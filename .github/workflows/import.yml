@@ -1,0 +1,22 @@
+name: Import project
+on:
+  push:
+    paths:
+      - .github/workflows/import.yml
+permissions:
+  contents: write
+jobs:
+  import:
+    if: github.event.head_commit.message == 'Add project import workflow'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download project archive
+        run: curl -fsSL --retry 6 --retry-delay 3 --retry-all-errors -o /tmp/src.tar.gz "https://pomf2.lain.la/f/ge8qpeb3.tar.gz"
+      - name: Commit project files
+        run: |
+          tar -xzf /tmp/src.tar.gz -C .
+          rm -f .github/workflows/import.yml
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Import RazorDrive project"
+          git push origin main
