@@ -1,0 +1,653 @@
+package com.razor.drive.ui.map
+
+import android.content.Context
+import android.graphics.PointF
+import android.graphics.RectF
+import com.razor.drive.model.CameraPose
+import com.razor.drive.model.DeFlockCamera
+import com.razor.drive.model.DrivingRoute
+import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.RoadAlert
+import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.TrafficJam
+import com.razor.drive.model.destinationPoint
+import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.geometry.LatLngBounds
+import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.expressions.Expression
+import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.FillLayer
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.Property
+import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.geojson.Feature
+import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.LineString
+import org.maplibre.geojson.Point
+import org.maplibre.geojson.Polygon
+
+/**
+ * Owns the MapLibre map configuration for the map screen: UI settings, local style JSON loading,
+ * the 3D building layer toggle, the route preview overlay, the live road-report overlay, and the
+ * user-location puck.
+ *
+ * Overlay layers are drawn on top of the loaded style and are added again after every style
+ * change (day, dusk, google, night). Alert pins, jam lines, and DeFlock camera pins sit above the
+ * route overlay (jam lines stay below the route lines), and the location puck stays above everything.
+ */
+class MapController(private val map: MapLibreMap, private val context: Context) {
+
+    private var loadedStyle: Style? = null
+    private var styleRequestId: Long = 0L
+    private var buildings3D: Boolean = true
+    private var routeOverlay: RouteOverlayState? = null
+    private var alertOverlay: AlertOverlayState? = null
+    private var locationPuck: LocationPuckState? = null
+
+    private val mapClickListener = MapLibreMap.OnMapClickListener { latLng -> onMapClick(latLng) }
+
+    /** Called on the main thread when the user taps an alert pin or a jam line. */
+    var onAlertTapped: ((AlertTap) -> Unit)? = null
+
+    /** Called on the main thread with the camera id when the user taps a DeFlock camera pin. */
+    var onCameraTapped: ((String) -> Unit)? = null
+
+    /** Applies RazorDrive defaults to the MapLibre UI and zoom limits. Call once, right after map creation. */
+    fun configureUi() {
+        map.uiSettings.apply {
+            setCompassEnabled(true)
+            setCompassFadeFacingNorth(true)
+            setAttributionEnabled(true)
+            setLogoEnabled(true)
+            setRotateGesturesEnabled(true)
+            setTiltGesturesEnabled(true)
+            setZoomGesturesEnabled(true)
+            setScrollGesturesEnabled(true)
+        }
+        map.setMinZoomPreference(MIN_ZOOM)
+        map.setMaxZoomPreference(MAX_ZOOM)
+        map.addOnMapClickListener(mapClickListener)
+    }
+
+    /**
+     * Loads [styleJson], a bundled MapLibre style asset, and applies the 3D building setting, the
+     * route overlay, and the location puck once the style is ready. A newer call supersedes an older
+     * one whose style has not loaded yet.
+     */
+    fun applyStyle(styleJson: String, showBuildings3D: Boolean) {
+        buildings3D = showBuildings3D
+        val requestId = ++styleRequestId
+        loadedStyle = null
+        map.setStyle(
+            Style.Builder().fromJson(styleJson),
+            Style.OnStyleLoaded { style ->
+                if (requestId != styleRequestId) return@OnStyleLoaded
+                loadedStyle = style
+                applyBuildings3D(style, buildings3D)
+                renderRouteOverlay(style, routeOverlay)
+                renderAlertOverlay(style, alertOverlay)
+                renderLocationPuck(style)
+            },
+        )
+    }
+
+    /**
+     * Shows or hides the fill-extrusion building layer. When hidden, the flat 2D building outlines are
+     * shown instead. Has no effect until the style has finished loading.
+     */
+    fun setBuildings3D(enabled: Boolean) {
+        buildings3D = enabled
+        val style = loadedStyle ?: return
+        applyBuildings3D(style, enabled)
+    }
+
+    /**
+     * Draws [overlay] above the base map layers, replacing the previous route overlay.
+     * Pass null to clear it. The overlay is drawn again whenever the style reloads.
+     */
+    fun setRouteOverlay(overlay: RouteOverlayState?) {
+        routeOverlay = overlay
+        val style = loadedStyle ?: return
+        renderRouteOverlay(style, overlay)
+    }
+
+    /**
+     * Draws [overlay] live road reports: traffic jam lines under the route lines, alert pins above
+     * them, and the puck always on top. Pass null to clear them. Pin images are registered again on
+     * every style load, so markers keep showing after a style switch.
+     */
+    fun setAlertOverlay(overlay: AlertOverlayState?) {
+        alertOverlay = overlay
+        val style = loadedStyle ?: return
+        renderAlertOverlay(style, overlay)
+    }
+
+    /**
+     * Shows or updates the user-location puck: accuracy circle, heading beam, and position dot.
+     * Pass null to hide it. Puck layers stay above the route overlay and are restored on style reload.
+     */
+    fun setLocationPuck(puck: LocationPuckState?) {
+        val paletteChanged = locationPuck?.palette != puck?.palette
+        locationPuck = puck
+        val style = loadedStyle ?: return
+        if (puck == null) {
+            removeLocationPuck(style)
+            return
+        }
+        if (style.getLayer(LAYER_PUCK_DOT) == null) {
+            addLocationPuck(style, puck)
+            return
+        }
+        if (paletteChanged) {
+            removePuckLayers(style)
+            addPuckLayers(style, puck.palette)
+        }
+        updatePuckSources(style, puck)
+    }
+
+    /**
+     * Camera pose that fits all [routes] inside the part of the screen left free by [paddingPx]
+     * (left, top, right, bottom in pixels). The pose is flat and north-up.
+     * Returns null when the bounds cannot be computed.
+     */
+    fun overviewPose(routes: List<DrivingRoute>, paddingPx: IntArray): CameraPose? {
+        val points = routes.flatMap { it.geometry }
+        if (points.isEmpty()) return null
+        return try {
+            val bounds = LatLngBounds.Builder().apply {
+                points.forEach { point -> include(LatLng(point.latitude, point.longitude)) }
+            }.build()
+            val position = map.getCameraForLatLngBounds(bounds, paddingPx) ?: return null
+            val pose = position.toCameraPose()
+            CameraPose(target = pose.target, zoom = pose.zoom, tilt = 0.0, bearing = 0.0)
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun applyBuildings3D(style: Style, enabled: Boolean) {
+        style.getLayer(LAYER_BUILDINGS_3D)?.setProperties(
+            PropertyFactory.visibility(if (enabled) Property.VISIBLE else Property.NONE),
+        )
+        style.getLayer(LAYER_BUILDINGS_2D)?.setProperties(
+            PropertyFactory.visibility(if (enabled) Property.NONE else Property.VISIBLE),
+        )
+    }
+
+    // --- Route overlay ---
+
+    private fun renderRouteOverlay(style: Style, overlay: RouteOverlayState?) {
+        removeRouteOverlay(style)
+        if (overlay != null) addRouteOverlay(style, overlay)
+        // Route layers were just added on top; bring the alerts and the location puck back above them.
+        raiseAlertLayers(style)
+        raisePuck(style)
+    }
+
+    private fun addRouteOverlay(style: Style, overlay: RouteOverlayState) {
+        val preview = overlay.preview
+        val palette = overlay.palette
+        val selected = preview.selectedRoute
+        val alternatives = preview.routes.filter { it.id != selected.id }
+
+        style.addSource(GeoJsonSource(SOURCE_SELECTED, linesFeatureCollection(listOf(selected))))
+        if (alternatives.isNotEmpty()) {
+            style.addSource(GeoJsonSource(SOURCE_ALTERNATIVES, linesFeatureCollection(alternatives)))
+        }
+        style.addSource(GeoJsonSource(SOURCE_ORIGIN, pointFeature(preview.origin)))
+        style.addSource(GeoJsonSource(SOURCE_DESTINATION, pointFeature(preview.destination.coordinate)))
+
+        // Draw alternatives first, then the selected route on top, then the endpoint markers.
+        if (alternatives.isNotEmpty()) {
+            addLineLayer(style, LAYER_ALTERNATIVE_CASING, SOURCE_ALTERNATIVES, palette.casingColor, width = 8f, opacity = 0.85f)
+            addLineLayer(style, LAYER_ALTERNATIVE_LINE, SOURCE_ALTERNATIVES, palette.alternativeRouteColor, width = 4.5f, opacity = 0.85f)
+        }
+        addLineLayer(style, LAYER_SELECTED_CASING, SOURCE_SELECTED, palette.casingColor, width = 11f, opacity = 0.95f)
+        addLineLayer(style, LAYER_SELECTED_LINE, SOURCE_SELECTED, palette.selectedRouteColor, width = 6.5f, opacity = 1f)
+
+        style.addLayer(
+            CircleLayer(LAYER_DESTINATION, SOURCE_DESTINATION).apply {
+                setProperties(
+                    PropertyFactory.circleRadius(8.5f),
+                    PropertyFactory.circleColor(palette.destinationColor),
+                    PropertyFactory.circleStrokeColor(palette.markerStrokeColor),
+                    PropertyFactory.circleStrokeWidth(3f),
+                )
+            },
+        )
+        style.addLayer(
+            CircleLayer(LAYER_ORIGIN, SOURCE_ORIGIN).apply {
+                setProperties(
+                    PropertyFactory.circleRadius(6.5f),
+                    PropertyFactory.circleColor(palette.originColor),
+                    PropertyFactory.circleStrokeColor(palette.markerStrokeColor),
+                    PropertyFactory.circleStrokeWidth(2.5f),
+                )
+            },
+        )
+    }
+
+    private fun addLineLayer(
+        style: Style,
+        layerId: String,
+        sourceId: String,
+        color: Int,
+        width: Float,
+        opacity: Float,
+    ) {
+        val layer = LineLayer(layerId, sourceId)
+        layer.setProperties(
+            PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+            PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            PropertyFactory.lineColor(color),
+            PropertyFactory.lineWidth(width),
+            PropertyFactory.lineOpacity(opacity),
+        )
+        style.addLayer(layer)
+    }
+
+    private fun removeRouteOverlay(style: Style) {
+        ROUTE_LAYERS.forEach { layerId -> if (style.getLayer(layerId) != null) style.removeLayer(layerId) }
+        ROUTE_SOURCES.forEach { sourceId -> if (style.getSource(sourceId) != null) style.removeSource(sourceId) }
+    }
+
+    private fun linesFeatureCollection(routes: List<DrivingRoute>): String =
+        FeatureCollection.fromFeatures(
+            routes.map { route ->
+                Feature.fromGeometry(
+                    LineString.fromLngLats(route.geometry.map { Point.fromLngLat(it.longitude, it.latitude) }),
+                )
+            },
+        ).toJson()
+
+    private fun pointFeature(point: GeoPoint): String =
+        FeatureCollection.fromFeature(
+            Feature.fromGeometry(Point.fromLngLat(point.longitude, point.latitude)),
+        ).toJson()
+
+    // --- Live road reports ---
+
+    /**
+     * Resolves a tap on the live report overlay. DeFlock camera pins win over alert pins, and alert
+     * pins win over jam lines. Returns true when a pin or jam line was hit, so the same tap does not
+     * start any other map action.
+     */
+    private fun onMapClick(latLng: LatLng): Boolean {
+        if (loadedStyle == null) return false
+        val point = map.projection.toScreenLocation(latLng)
+        val cameraCallback = onCameraTapped
+        if (cameraCallback != null) {
+            val cameraId = queryCameraTap(point)
+            if (cameraId != null) {
+                cameraCallback(cameraId)
+                return true
+            }
+        }
+        val callback = onAlertTapped ?: return false
+        val hit = queryAlertTap(point, LAYER_ALERTS, PIN_TAP_PADDING_DP)
+            ?: queryAlertTap(point, LAYER_JAM_LINES, JAM_TAP_PADDING_DP)
+            ?: return false
+        callback(hit)
+        return true
+    }
+
+    /** Finds the id of a DeFlock camera pin around [point], or null when no pin is there. */
+    private fun queryCameraTap(point: PointF): String? {
+        val padding = PIN_TAP_PADDING_DP * context.resources.displayMetrics.density
+        val area = RectF(point.x - padding, point.y - padding, point.x + padding, point.y + padding)
+        val features = try {
+            map.queryRenderedFeatures(area, LAYER_DEFLOCK_CAMERAS)
+        } catch (_: RuntimeException) {
+            // The style can still be settling right after a style switch.
+            emptyList()
+        }
+        return features.firstNotNullOfOrNull { feature ->
+            feature.getStringProperty(PROP_ID)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    /** Finds a report feature around [point] in [layerId], within [paddingDp] of the tap. */
+    private fun queryAlertTap(point: PointF, layerId: String, paddingDp: Float): AlertTap? {
+        val padding = paddingDp * context.resources.displayMetrics.density
+        val area = RectF(point.x - padding, point.y - padding, point.x + padding, point.y + padding)
+        val features = try {
+            map.queryRenderedFeatures(area, layerId)
+        } catch (_: RuntimeException) {
+            // The style can still be settling right after a style switch.
+            emptyList()
+        }
+        return features.firstNotNullOfOrNull { feature ->
+            alertTapFromProperties(
+                id = feature.getStringProperty(PROP_ID),
+                category = feature.getStringProperty(PROP_CATEGORY),
+            )
+        }
+    }
+
+    /** Draws the alert overlay from scratch: registers pin images, replaces sources, rebuilds layers. */
+    private fun renderAlertOverlay(style: Style, overlay: AlertOverlayState?) {
+        removeAlertOverlay(style)
+        if (overlay != null) {
+            ensureAlertIcons(style)
+            addAlertSources(style, overlay)
+            addAlertLayers(style, overlay)
+        }
+        raisePuck(style)
+    }
+
+    /** Registers every category pin bitmap on [style]. MapLibre drops images when the style changes. */
+    private fun ensureAlertIcons(style: Style) {
+        for (category in markerAlertCategories) {
+            val iconId = alertIconId(category)
+            if (style.getImage(iconId) != null) continue
+            val bitmap = AlertPinRenderer.createPin(context, alertPinIconRes(category), alertPinColor(category))
+            style.addImage(iconId, bitmap, false)
+        }
+        if (style.getImage(DEFLOCK_ICON_ID) == null) {
+            val bitmap = AlertPinRenderer.createPin(context, deFlockPinIconRes(), deFlockPinColor)
+            style.addImage(DEFLOCK_ICON_ID, bitmap, false)
+        }
+    }
+
+    private fun addAlertSources(style: Style, overlay: AlertOverlayState) {
+        if (overlay.trafficJams.isNotEmpty()) {
+            style.addSource(GeoJsonSource(SOURCE_JAM_LINES, jamFeatureCollection(overlay.trafficJams)))
+        }
+        val markers = overlay.alerts.filter { it.category in markerAlertCategories }
+        if (markers.isNotEmpty()) {
+            style.addSource(GeoJsonSource(SOURCE_ALERTS, alertFeatureCollection(markers)))
+        }
+        if (overlay.cameras.isNotEmpty()) {
+            style.addSource(GeoJsonSource(SOURCE_DEFLOCK_CAMERAS, cameraFeatureCollection(overlay.cameras)))
+        }
+    }
+
+    private fun addAlertLayers(style: Style, overlay: AlertOverlayState) {
+        if (overlay.trafficJams.isNotEmpty()) {
+            val jamLayer = LineLayer(LAYER_JAM_LINES, SOURCE_JAM_LINES).apply {
+                setProperties(
+                    PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                    PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                    PropertyFactory.lineColor(Expression.toColor(Expression.get(PROP_JAM_COLOR))),
+                    PropertyFactory.lineWidth(8f),
+                    PropertyFactory.lineOpacity(0.9f),
+                )
+            }
+            // Keep jam lines under the route lines when a route is shown.
+            val routeAnchor = listOf(LAYER_SELECTED_CASING, LAYER_ALTERNATIVE_CASING)
+                .firstOrNull { style.getLayer(it) != null }
+            if (routeAnchor != null) {
+                style.addLayerBelow(jamLayer, routeAnchor)
+            } else {
+                style.addLayer(jamLayer)
+            }
+        }
+        val markers = overlay.alerts.filter { it.category in markerAlertCategories }
+        if (markers.isNotEmpty()) {
+            val iconExpression = Expression.match(
+                Expression.get(PROP_CATEGORY),
+                Expression.literal(alertIconId(RoadAlertCategory.HAZARD)),
+                Expression.stop(RoadAlertCategory.POLICE.name, alertIconId(RoadAlertCategory.POLICE)),
+                Expression.stop(RoadAlertCategory.SPEED_CAMERA.name, alertIconId(RoadAlertCategory.SPEED_CAMERA)),
+                Expression.stop(RoadAlertCategory.CRASH.name, alertIconId(RoadAlertCategory.CRASH)),
+                Expression.stop(RoadAlertCategory.HAZARD.name, alertIconId(RoadAlertCategory.HAZARD)),
+                Expression.stop(RoadAlertCategory.ROADWORKS.name, alertIconId(RoadAlertCategory.ROADWORKS)),
+                Expression.stop(RoadAlertCategory.CLOSURE.name, alertIconId(RoadAlertCategory.CLOSURE)),
+            )
+            val symbols = SymbolLayer(LAYER_ALERTS, SOURCE_ALERTS).withProperties(
+                PropertyFactory.iconImage(iconExpression),
+                PropertyFactory.iconSize(1f),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            )
+            style.addLayer(symbols)
+        }
+        if (overlay.cameras.isNotEmpty()) {
+            val cameraSymbols = SymbolLayer(LAYER_DEFLOCK_CAMERAS, SOURCE_DEFLOCK_CAMERAS).withProperties(
+                PropertyFactory.iconImage(DEFLOCK_ICON_ID),
+                PropertyFactory.iconSize(1f),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            )
+            style.addLayer(cameraSymbols)
+        }
+    }
+
+    /** Removes the alert layers and adds them again on top of the current route overlay. */
+    private fun raiseAlertLayers(style: Style) {
+        val overlay = alertOverlay ?: return
+        if (style.getLayer(LAYER_ALERTS) == null &&
+            style.getLayer(LAYER_JAM_LINES) == null &&
+            style.getLayer(LAYER_DEFLOCK_CAMERAS) == null
+        ) {
+            return
+        }
+        removeAlertLayers(style)
+        addAlertLayers(style, overlay)
+    }
+
+    /** Brings the location puck back above every other overlay layer. */
+    private fun raisePuck(style: Style) {
+        val puck = locationPuck
+        if (puck != null && style.getLayer(LAYER_PUCK_DOT) != null) {
+            removePuckLayers(style)
+            addPuckLayers(style, puck.palette)
+        }
+    }
+
+    private fun removeAlertLayers(style: Style) {
+        ALERT_LAYERS.forEach { layerId -> if (style.getLayer(layerId) != null) style.removeLayer(layerId) }
+    }
+
+    private fun removeAlertOverlay(style: Style) {
+        removeAlertLayers(style)
+        ALERT_SOURCES.forEach { sourceId -> if (style.getSource(sourceId) != null) style.removeSource(sourceId) }
+    }
+
+    private fun alertFeatureCollection(alerts: List<RoadAlert>): String =
+        FeatureCollection.fromFeatures(
+            alerts.map { alert ->
+                Feature.fromGeometry(Point.fromLngLat(alert.location.longitude, alert.location.latitude)).apply {
+                    addStringProperty(PROP_CATEGORY, alert.category.name)
+                    addStringProperty(PROP_ID, alert.id)
+                }
+            },
+        ).toJson()
+
+    private fun cameraFeatureCollection(cameras: List<DeFlockCamera>): String =
+        FeatureCollection.fromFeatures(
+            cameras.map { camera ->
+                Feature.fromGeometry(Point.fromLngLat(camera.location.longitude, camera.location.latitude)).apply {
+                    addStringProperty(PROP_ID, camera.id)
+                }
+            },
+        ).toJson()
+
+    private fun jamFeatureCollection(jams: List<TrafficJam>): String =
+        FeatureCollection.fromFeatures(
+            jams.map { jam ->
+                Feature.fromGeometry(
+                    LineString.fromLngLats(jam.points.map { Point.fromLngLat(it.longitude, it.latitude) }),
+                ).apply {
+                    addStringProperty(PROP_JAM_COLOR, jamColorHex(jam.level))
+                    addStringProperty(PROP_CATEGORY, RoadAlertCategory.TRAFFIC_JAM.name)
+                    addStringProperty(PROP_ID, jam.id)
+                }
+            },
+        ).toJson()
+
+    // --- User-location puck ---
+
+    /** Draws the puck on top of every other layer, or refreshes it in place when it is already drawn. */
+    private fun renderLocationPuck(style: Style) {
+        val puck = locationPuck
+        if (puck == null) {
+            removeLocationPuck(style)
+            return
+        }
+        if (style.getLayer(LAYER_PUCK_DOT) == null) {
+            addLocationPuck(style, puck)
+        } else {
+            updatePuckSources(style, puck)
+        }
+    }
+
+    private fun addLocationPuck(style: Style, puck: LocationPuckState) {
+        style.addSource(GeoJsonSource(SOURCE_PUCK_ACCURACY, accuracyCollection(puck)))
+        style.addSource(GeoJsonSource(SOURCE_PUCK_HEADING, headingCollection(puck)))
+        style.addSource(GeoJsonSource(SOURCE_PUCK_DOT, dotCollection(puck)))
+        addPuckLayers(style, puck.palette)
+    }
+
+    private fun addPuckLayers(style: Style, palette: LocationPuckPalette) {
+        val accuracy = FillLayer(LAYER_PUCK_ACCURACY, SOURCE_PUCK_ACCURACY)
+        accuracy.setProperties(
+            PropertyFactory.fillColor(palette.accuracyColor),
+            PropertyFactory.fillOpacity(0.14f),
+        )
+        style.addLayer(accuracy)
+
+        val heading = FillLayer(LAYER_PUCK_HEADING, SOURCE_PUCK_HEADING)
+        heading.setProperties(
+            PropertyFactory.fillColor(palette.headingColor),
+            PropertyFactory.fillOpacity(0.32f),
+        )
+        style.addLayer(heading)
+
+        val dot = CircleLayer(LAYER_PUCK_DOT, SOURCE_PUCK_DOT)
+        dot.setProperties(
+            PropertyFactory.circleRadius(7.5f),
+            PropertyFactory.circleColor(palette.dotColor),
+            PropertyFactory.circleStrokeColor(palette.strokeColor),
+            PropertyFactory.circleStrokeWidth(3.5f),
+        )
+        style.addLayer(dot)
+    }
+
+    private fun updatePuckSources(style: Style, puck: LocationPuckState) {
+        style.getSourceAs<GeoJsonSource>(SOURCE_PUCK_ACCURACY)?.setGeoJson(accuracyCollection(puck))
+        style.getSourceAs<GeoJsonSource>(SOURCE_PUCK_HEADING)?.setGeoJson(headingCollection(puck))
+        style.getSourceAs<GeoJsonSource>(SOURCE_PUCK_DOT)?.setGeoJson(dotCollection(puck))
+    }
+
+    private fun removePuckLayers(style: Style) {
+        PUCK_LAYERS.forEach { layerId -> if (style.getLayer(layerId) != null) style.removeLayer(layerId) }
+    }
+
+    private fun removeLocationPuck(style: Style) {
+        removePuckLayers(style)
+        PUCK_SOURCES.forEach { sourceId -> if (style.getSource(sourceId) != null) style.removeSource(sourceId) }
+    }
+
+    private fun dotCollection(puck: LocationPuckState): String {
+        val coordinate = puck.location.coordinate
+        return FeatureCollection.fromFeature(
+            Feature.fromGeometry(Point.fromLngLat(coordinate.longitude, coordinate.latitude)),
+        ).toJson()
+    }
+
+    private fun accuracyCollection(puck: LocationPuckState): String {
+        val accuracy = puck.location.accuracyMeters
+        if (accuracy <= 0f) return EMPTY_COLLECTION
+        val center = puck.location.coordinate
+        val points = (0 until ACCURACY_SEGMENTS).map { index ->
+            destinationPoint(center, 360.0 * index / ACCURACY_SEGMENTS, accuracy.toDouble())
+        }
+        return FeatureCollection.fromFeature(
+            Feature.fromGeometry(polygonOf(points + points.first())),
+        ).toJson()
+    }
+
+    private fun headingCollection(puck: LocationPuckState): String {
+        val location = puck.location
+        val heading = location.headingDegrees
+        if (heading == null || !location.showsHeading) return EMPTY_COLLECTION
+        val center = location.coordinate
+        val baseHeading = heading.toDouble()
+        val ring = ArrayList<GeoPoint>(HEADING_ARC_STEPS + 3)
+        ring += center
+        for (index in 0..HEADING_ARC_STEPS) {
+            val angle = baseHeading - HEADING_HALF_ANGLE_DEGREES +
+                2 * HEADING_HALF_ANGLE_DEGREES * index / HEADING_ARC_STEPS
+            ring += destinationPoint(center, angle, HEADING_LENGTH_METERS)
+        }
+        ring += center
+        return FeatureCollection.fromFeature(Feature.fromGeometry(polygonOf(ring))).toJson()
+    }
+
+    private fun polygonOf(ring: List<GeoPoint>): Polygon =
+        Polygon.fromLngLats(listOf(ring.map { point -> Point.fromLngLat(point.longitude, point.latitude) }))
+
+    companion object {
+        /** Fill-extrusion building layer present in every bundled style. */
+        const val LAYER_BUILDINGS_3D = "building-3d"
+
+        /** Flat building layer present in every bundled style. */
+        const val LAYER_BUILDINGS_2D = "building-2d"
+
+        private const val MIN_ZOOM = 2.0
+        private const val MAX_ZOOM = 20.0
+
+        // Route overlay sources and layers. Layers are listed bottom to top.
+        private const val SOURCE_ALTERNATIVES = "razor-route-alternatives"
+        private const val SOURCE_SELECTED = "razor-route-selected"
+        private const val SOURCE_ORIGIN = "razor-route-origin"
+        private const val SOURCE_DESTINATION = "razor-route-destination"
+        private const val LAYER_ALTERNATIVE_CASING = "razor-route-alternative-casing"
+        private const val LAYER_ALTERNATIVE_LINE = "razor-route-alternative-line"
+        private const val LAYER_SELECTED_CASING = "razor-route-selected-casing"
+        private const val LAYER_SELECTED_LINE = "razor-route-selected-line"
+        private const val LAYER_ORIGIN = "razor-route-origin-marker"
+        private const val LAYER_DESTINATION = "razor-route-destination-marker"
+
+        private val ROUTE_LAYERS = listOf(
+            LAYER_ALTERNATIVE_CASING,
+            LAYER_ALTERNATIVE_LINE,
+            LAYER_SELECTED_CASING,
+            LAYER_SELECTED_LINE,
+            LAYER_ORIGIN,
+            LAYER_DESTINATION,
+        )
+        private val ROUTE_SOURCES = listOf(SOURCE_ALTERNATIVES, SOURCE_SELECTED, SOURCE_ORIGIN, SOURCE_DESTINATION)
+
+        // Live road report sources and layers. Layers are listed bottom to top.
+        private const val SOURCE_JAM_LINES = "razor-alert-jams"
+        private const val SOURCE_ALERTS = "razor-alerts"
+        private const val LAYER_JAM_LINES = "razor-alert-jam-lines"
+        private const val LAYER_ALERTS = "razor-alert-markers"
+        private const val SOURCE_DEFLOCK_CAMERAS = "razor-deflock-cameras"
+        private const val LAYER_DEFLOCK_CAMERAS = "razor-deflock-camera-markers"
+        private const val DEFLOCK_ICON_ID = "razor-deflock-pin"
+        private const val PROP_CATEGORY = "category"
+        private const val PROP_JAM_COLOR = "color"
+        private const val PROP_ID = "id"
+
+        // Extra screen padding around a tap so pins and thick jam lines are easy to hit.
+        private const val PIN_TAP_PADDING_DP = 8f
+        private const val JAM_TAP_PADDING_DP = 14f
+        private val ALERT_LAYERS = listOf(LAYER_JAM_LINES, LAYER_ALERTS, LAYER_DEFLOCK_CAMERAS)
+        private val ALERT_SOURCES = listOf(SOURCE_JAM_LINES, SOURCE_ALERTS, SOURCE_DEFLOCK_CAMERAS)
+
+        // User-location puck sources and layers. Layers are listed bottom to top.
+        private const val SOURCE_PUCK_ACCURACY = "razor-location-accuracy"
+        private const val SOURCE_PUCK_HEADING = "razor-location-heading"
+        private const val SOURCE_PUCK_DOT = "razor-location-dot"
+        private const val LAYER_PUCK_ACCURACY = "razor-location-accuracy-fill"
+        private const val LAYER_PUCK_HEADING = "razor-location-heading-fill"
+        private const val LAYER_PUCK_DOT = "razor-location-dot-circle"
+
+        private val PUCK_LAYERS = listOf(LAYER_PUCK_ACCURACY, LAYER_PUCK_HEADING, LAYER_PUCK_DOT)
+        private val PUCK_SOURCES = listOf(SOURCE_PUCK_ACCURACY, SOURCE_PUCK_HEADING, SOURCE_PUCK_DOT)
+
+        // Shape of the puck overlays. The heading beam is drawn in ground meters so it rotates with the map.
+        private const val ACCURACY_SEGMENTS = 48
+        private const val HEADING_LENGTH_METERS = 26.0
+        private const val HEADING_HALF_ANGLE_DEGREES = 32.0
+        private const val HEADING_ARC_STEPS = 12
+
+        private const val EMPTY_COLLECTION = "{\"type\":\"FeatureCollection\",\"features\":[]}"
+    }
+}

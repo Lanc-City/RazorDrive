@@ -1,0 +1,501 @@
+package com.razor.drive.ui.map
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.razor.drive.data.MapStyleAssetSource
+import com.razor.drive.data.SettingsRepository
+import com.razor.drive.data.alerts.DeFlockCameraRepository
+import com.razor.drive.data.alerts.RoadAlertRepository
+import com.razor.drive.data.location.LocationFix
+import com.razor.drive.data.location.LocationSource
+import com.razor.drive.data.voice.AlertVoice
+import com.razor.drive.model.AlertDistance
+import com.razor.drive.model.AlertFeed
+import com.razor.drive.model.AppSettings
+import com.razor.drive.model.DeFlockCamera
+import com.razor.drive.model.DrivingRoute
+import com.razor.drive.model.DriveState
+import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.RoadAlert
+import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.TrafficJam
+import com.razor.drive.model.UserLocation
+import com.razor.drive.model.distanceMiles
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** UI state of the map screen. */
+data class MapUiState(
+    val settings: AppSettings = AppSettings(),
+    val styleJson: String? = null,
+    val driveState: DriveState = DriveState(),
+    val recenterRequest: Int = 0,
+    val mapCenter: GeoPoint? = null,
+    /** Latest real device location, or null while permission is missing or no fix has arrived yet. */
+    val userLocation: UserLocation? = null,
+    /** Live road reports that pass the alert switches, ready to draw as pins. */
+    val alerts: List<RoadAlert> = emptyList(),
+    /** Live traffic jam lines that pass the alert switches. */
+    val trafficJams: List<TrafficJam> = emptyList(),
+    /** Live report picked on the map for the details card, or null when no card is open. */
+    val selectedAlert: AlertDetails? = null,
+    /** DeFlock cameras around the driver, ready to draw as pins; empty while the switch is off. */
+    val deFlockCameras: List<DeFlockCamera> = emptyList(),
+    /** DeFlock camera picked on the map for the details card, or null when no card is open. */
+    val selectedCamera: DeFlockCamera? = null,
+)
+
+/**
+ * Owns the map screen state: map-related settings, the loaded style JSON, real device location for
+ * the camera, puck, and alert queries, recenter requests, the current map center, live road reports
+ * from [alertRepository], and DeFlock cameras from [deFlockRepository].
+ *
+ * The map only falls back to [com.razor.drive.model.DefaultLocation] through [CameraController] when
+ * there is no device fix yet. While a fix exists, [MapUiState.driveState] and
+ * [MapUiState.userLocation] carry the device coordinates only.
+ *
+ * Alert polling runs only while location updates are active and at least one alert category is
+ * switched on. It asks for a window around the device location (map center when no fix exists), at
+ * most once per [MIN_ALERT_REQUEST_INTERVAL_MILLIS] and at most every [ALERT_POLL_INTERVAL_MILLIS].
+ * The switches filter [MapUiState.alerts] and [MapUiState.trafficJams] as soon as they change.
+ *
+ * DeFlock camera polling runs while location updates are active and the DeFlock switch is on. On
+ * every location fix, [ProximityAlertTracker] checks the enabled DeFlock cameras and the enabled
+ * Waze alerts against the driver, and [alertVoice] speaks a short warning once per camera or alert
+ * within the selected alert distance. Traffic jam lines are never announced.
+ */
+class MapViewModel(
+    settingsRepository: SettingsRepository,
+    styleAssetSource: MapStyleAssetSource,
+    private val locationSource: LocationSource,
+    private val alertRepository: RoadAlertRepository,
+    private val deFlockRepository: DeFlockCameraRepository,
+    private val alertVoice: AlertVoice,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+) : ViewModel() {
+
+    private val recenterRequests = MutableStateFlow(0)
+    private val mapCenter = MutableStateFlow<GeoPoint?>(null)
+    private val location = MutableStateFlow(LocationSnapshot())
+    private val navigationActive = MutableStateFlow(false)
+    private val alertFeed = MutableStateFlow(AlertFeed.EMPTY)
+    private val selectedAlertTap = MutableStateFlow<AlertTap?>(null)
+    private val alertWake = Channel<Unit>(Channel.CONFLATED)
+    private val deFlockCameras = MutableStateFlow<List<DeFlockCamera>>(emptyList())
+    private val selectedCameraId = MutableStateFlow<String?>(null)
+    private val cameraWake = Channel<Unit>(Channel.CONFLATED)
+    private val cameraProximity = ProximityAlertTracker(nowMillis)
+    private val alertProximity = ProximityAlertTracker(nowMillis)
+
+    private var locationJob: Job? = null
+    private var alertJob: Job? = null
+    private var deFlockJob: Job? = null
+    private var locationUpdatesActive: Boolean = false
+
+    @Volatile
+    private var alertCategories: Set<RoadAlertCategory> = emptySet()
+
+    @Volatile
+    private var deFlockEnabled: Boolean = true
+
+    @Volatile
+    private var alertVoiceEnabled: Boolean = true
+
+    @Volatile
+    private var alertDistance: AlertDistance = AlertDistance.NORMAL
+
+    private val styleJson: Flow<String> = settingsRepository.settings
+        .map { it.mapStyle }
+        .distinctUntilChanged()
+        .map(styleAssetSource::load)
+        .flowOn(Dispatchers.IO)
+
+    init {
+        viewModelScope.launch {
+            settingsRepository.settings
+                .map {
+                    MapSafetyPrefs(
+                        alertCategories = it.visibleAlertCategories,
+                        deFlockEnabled = it.deFlockEnabled,
+                        alertVoiceEnabled = it.alertVoiceEnabled,
+                        alertDistance = it.alertDistance,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect(::onSafetyPrefsChanged)
+        }
+    }
+
+    /** Device location with the active navigation flag layered on the drive state. */
+    private val driveInput: Flow<LocationSnapshot> = combine(location, navigationActive) { snapshot, navigating ->
+        snapshot.copy(driveState = snapshot.driveState.copy(isNavigating = navigating))
+    }
+
+    /** Settings with the stored alert feed filtered by the alert switches. */
+    private val settingsAndAlerts: Flow<Pair<AppSettings, AlertFeed>> = combine(
+        settingsRepository.settings,
+        alertFeed,
+    ) { settings, feed ->
+        settings to AlertFeed(
+            alerts = feed.alerts.filter { alert ->
+                alert.category != RoadAlertCategory.TRAFFIC_JAM && settings.isAlertCategoryVisible(alert.category)
+            },
+            jams = if (settings.isAlertCategoryVisible(RoadAlertCategory.TRAFFIC_JAM)) feed.jams else emptyList(),
+        )
+    }
+
+    /** Settings, filtered reports, and the report picked on the map resolved against them. */
+    private val selectionState: Flow<AlertSelectionState> = combine(
+        settingsAndAlerts,
+        selectedAlertTap,
+    ) { (settings, feed), tap ->
+        AlertSelectionState(settings = settings, feed = feed, selected = tap?.resolveIn(feed))
+    }
+
+    /** DeFlock cameras filtered by the DeFlock switch, and the picked camera resolved against them. */
+    private val cameraState: Flow<CameraSelectionState> = combine(
+        settingsRepository.settings.map { it.deFlockEnabled }.distinctUntilChanged(),
+        deFlockCameras,
+        selectedCameraId,
+    ) { enabled, cameras, selectedId ->
+        val visible = if (enabled) cameras else emptyList()
+        CameraSelectionState(cameras = visible, selected = visible.firstOrNull { it.id == selectedId })
+    }
+
+    /** Report selection and camera selection combined, so both cards never open together. */
+    private val mapSelectionState: Flow<MapSelectionState> = combine(
+        selectionState,
+        cameraState,
+    ) { alerts, cameras -> MapSelectionState(alertSelection = alerts, cameraSelection = cameras) }
+
+    val uiState: StateFlow<MapUiState> = combine(
+        mapSelectionState,
+        styleJson,
+        driveInput,
+        recenterRequests,
+        mapCenter,
+    ) { selection, json, snapshot, recenter, center ->
+        val alertSelection = selection.alertSelection
+        MapUiState(
+            settings = alertSelection.settings,
+            styleJson = json,
+            driveState = snapshot.driveState,
+            recenterRequest = recenter,
+            mapCenter = center,
+            userLocation = snapshot.userLocation,
+            alerts = alertSelection.feed.alerts,
+            trafficJams = alertSelection.feed.jams,
+            selectedAlert = alertSelection.selected,
+            deFlockCameras = selection.cameraSelection.cameras,
+            selectedCamera = selection.cameraSelection.selected,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = MapUiState(),
+    )
+
+    /**
+     * Starts fetching device location and, when alerts or DeFlock cameras are on, their poll loops.
+     * Call from the screen's start lifecycle event. Does nothing when updates are already running.
+     */
+    fun startLocationUpdates() {
+        locationUpdatesActive = true
+        if (locationJob?.isActive != true) {
+            locationJob = viewModelScope.launch {
+                locationSource.locationUpdates().collect(::onLocationFix)
+            }
+        }
+        ensureAlertJob(wake = false)
+        ensureDeFlockJob(wake = false)
+    }
+
+    /**
+     * Stops device location updates and live report polling. The last fix and the reports already
+     * shown stay on the map until new data arrives after the next [startLocationUpdates].
+     */
+    fun stopLocationUpdates() {
+        locationJob?.cancel()
+        locationJob = null
+        locationUpdatesActive = false
+        alertJob?.cancel()
+        alertJob = null
+        deFlockJob?.cancel()
+        deFlockJob = null
+    }
+
+    /** Re-engages camera following. */
+    fun onRecenterRequested() {
+        recenterRequests.update { it + 1 }
+    }
+
+    /**
+     * Records the current map center. It is the route origin fallback and the alert and camera query
+     * center while no device fix exists. A pan wakes the pollers so new data loads right away.
+     */
+    fun onMapCenterChanged(center: GeoPoint) {
+        mapCenter.value = center
+        if (alertJob?.isActive == true) alertWake.trySend(Unit)
+        if (deFlockJob?.isActive == true) cameraWake.trySend(Unit)
+    }
+
+    /**
+     * Marks whether turn-by-turn navigation is active. While active, the camera switches to the
+     * tilted 3D heading-up driving view and stays there even when the user is not moving.
+     */
+    fun setNavigating(active: Boolean) {
+        navigationActive.value = active
+    }
+
+    /** Opens the details card for the live report the user tapped, or updates it to another report. */
+    fun onAlertTapped(tap: AlertTap) {
+        selectedAlertTap.value = tap
+        selectedCameraId.value = null
+    }
+
+    /** Closes the live report details card. */
+    fun onAlertDismissed() {
+        selectedAlertTap.value = null
+    }
+
+    /** Opens the details card for the DeFlock camera the user tapped, and closes any report card. */
+    fun onCameraTapped(cameraId: String) {
+        selectedCameraId.value = cameraId
+        selectedAlertTap.value = null
+    }
+
+    /** Closes the DeFlock camera details card. */
+    fun onCameraDismissed() {
+        selectedCameraId.value = null
+    }
+
+    private fun onLocationFix(fix: LocationFix) {
+        val previous = location.value
+        location.value = LocationSnapshot(
+            userLocation = UserLocation(
+                coordinate = fix.coordinate,
+                accuracyMeters = fix.accuracyMeters,
+                speedMph = fix.speedMph,
+                headingDegrees = fix.headingDegrees,
+            ),
+            driveState = DriveState(
+                fix = fix.coordinate,
+                speedMph = fix.speedMph,
+                headingDegrees = fix.headingDegrees ?: previous.driveState.headingDegrees,
+                isNavigating = previous.driveState.isNavigating,
+            ),
+        )
+        evaluateCameraProximity()
+        evaluateAlertProximity()
+    }
+
+    /** Applies stored switch changes to polling and closes cards that are no longer shown. */
+    private fun onSafetyPrefsChanged(prefs: MapSafetyPrefs) {
+        alertCategories = prefs.alertCategories
+        deFlockEnabled = prefs.deFlockEnabled
+        alertVoiceEnabled = prefs.alertVoiceEnabled
+        alertDistance = prefs.alertDistance
+        // Close the card when its category is switched off, so the switch does not reopen it later.
+        selectedAlertTap.update { tap -> tap?.takeIf { it.category == null || it.category in prefs.alertCategories } }
+        if (prefs.alertCategories.isEmpty()) {
+            // Master switch or every category is off: stop requests and drop all reports at once.
+            alertJob?.cancel()
+            alertJob = null
+            alertFeed.value = AlertFeed.EMPTY
+            alertRepository.clear()
+            alertProximity.clear()
+        } else {
+            ensureAlertJob(wake = true)
+            evaluateAlertProximity()
+        }
+        if (!prefs.deFlockEnabled) {
+            // DeFlock switch off: stop camera requests, drop the pins, and close the camera card.
+            deFlockJob?.cancel()
+            deFlockJob = null
+            deFlockCameras.value = emptyList()
+            selectedCameraId.value = null
+            deFlockRepository.clear()
+            cameraProximity.clear()
+        } else {
+            ensureDeFlockJob(wake = true)
+            evaluateCameraProximity()
+        }
+    }
+
+    private fun ensureAlertJob(wake: Boolean) {
+        if (!locationUpdatesActive || alertCategories.isEmpty()) return
+        if (alertJob?.isActive != true) {
+            alertJob = viewModelScope.launch { alertPollLoop() }
+            alertWake.trySend(Unit)
+            return
+        }
+        if (wake) alertWake.trySend(Unit)
+    }
+
+    private fun ensureDeFlockJob(wake: Boolean) {
+        if (!locationUpdatesActive || !deFlockEnabled) return
+        if (deFlockJob?.isActive != true) {
+            // The loop runs its first pass at once, so a new job needs no wake signal.
+            deFlockJob = viewModelScope.launch { deFlockPollLoop() }
+            return
+        }
+        if (wake) cameraWake.trySend(Unit)
+    }
+
+    /**
+     * Timer loop for live reports. Each pass runs at most one fetch, at least
+     * [MIN_ALERT_REQUEST_INTERVAL_MILLIS] apart. A fetch runs when the center moved at least
+     * [ALERT_REQUERY_DISTANCE_METERS] since the last one, or after [ALERT_STILL_REFRESH_MILLIS].
+     * The query center is the device location when known, otherwise the map center.
+     */
+    private suspend fun alertPollLoop() {
+        var lastFetchAtMillis = 0L
+        var lastAnchor: GeoPoint? = null
+        while (currentCoroutineContext().isActive) {
+            val categories = alertCategories
+            if (categories.isEmpty()) break
+            val now = nowMillis()
+            if (now - lastFetchAtMillis >= MIN_ALERT_REQUEST_INTERVAL_MILLIS) {
+                val center = location.value.userLocation?.coordinate ?: mapCenter.value
+                if (center != null) {
+                    val movedMeters = lastAnchor?.let { distanceMiles(it, center) * DrivingRoute.METERS_PER_MILE } ?: Double.MAX_VALUE
+                    val stillTooSoon = lastAnchor != null &&
+                        movedMeters < ALERT_REQUERY_DISTANCE_METERS &&
+                        now - lastFetchAtMillis < ALERT_STILL_REFRESH_MILLIS
+                    if (!stillTooSoon) {
+                        val includeAlerts = categories.any { it != RoadAlertCategory.TRAFFIC_JAM }
+                        val includeTraffic = RoadAlertCategory.TRAFFIC_JAM in categories
+                        val feed = alertRepository.refresh(center, includeAlerts, includeTraffic)
+                        if (alertCategories.isEmpty()) break
+                        alertFeed.value = feed
+                        // Close the card when the selected report is no longer in the feed.
+                        selectedAlertTap.update { tap -> tap?.takeIf { it.resolveIn(feed) != null } }
+                        evaluateAlertProximity()
+                        lastFetchAtMillis = nowMillis()
+                        lastAnchor = center
+                    }
+                }
+            }
+            val elapsed = if (lastFetchAtMillis == 0L) 0L else nowMillis() - lastFetchAtMillis
+            val waitMillis = if (lastFetchAtMillis == 0L) {
+                ALERT_POLL_INTERVAL_MILLIS
+            } else {
+                (ALERT_POLL_INTERVAL_MILLIS - elapsed).coerceAtLeast(MIN_ALERT_REQUEST_INTERVAL_MILLIS)
+            }
+            withTimeoutOrNull(waitMillis) { alertWake.receive() }
+        }
+    }
+
+    /**
+     * Timer loop for DeFlock cameras. Each pass asks [deFlockRepository] for cameras near the driver,
+     * which reuses its cache until the cache expires or the driver moves away. The query center is
+     * the device location when known, otherwise the map center.
+     */
+    private suspend fun deFlockPollLoop() {
+        while (currentCoroutineContext().isActive) {
+            if (!deFlockEnabled) break
+            val center = location.value.userLocation?.coordinate ?: mapCenter.value
+            if (center != null) {
+                val cameras = deFlockRepository.camerasNear(center)
+                if (!deFlockEnabled) break
+                if (cameras != null) {
+                    deFlockCameras.value = cameras
+                    // Close the camera card when the selected camera is no longer in the list.
+                    selectedCameraId.update { id -> id?.takeIf { selected -> cameras.any { it.id == selected } } }
+                    evaluateCameraProximity()
+                }
+            }
+            withTimeoutOrNull(CAMERA_POLL_INTERVAL_MILLIS) { cameraWake.receive() }
+        }
+    }
+
+    /** Announces the nearest approaching DeFlock camera once, when voice alerts are on. */
+    private fun evaluateCameraProximity() {
+        if (!deFlockEnabled || !alertVoiceEnabled) return
+        val position = location.value.userLocation?.coordinate ?: return
+        val camera = cameraProximity.nextAlert(
+            position = position,
+            candidates = deFlockCameras.value,
+            thresholdMeters = alertDistance.meters.toDouble(),
+            idOf = DeFlockCamera::id,
+            locationOf = DeFlockCamera::location,
+            nowMillis = nowMillis(),
+        ) ?: return
+        alertVoice.announceCameraAhead(camera)
+    }
+
+    /**
+     * Announces the nearest approaching Waze alert once, when voice alerts are on. Only pin reports
+     * of enabled categories count. Traffic jam lines are drawn on the map but never announced.
+     */
+    private fun evaluateAlertProximity() {
+        if (!alertVoiceEnabled) return
+        val categories = alertCategories
+        if (categories.isEmpty()) return
+        val position = location.value.userLocation?.coordinate ?: return
+        val alerts = alertFeed.value.alerts.filter {
+            it.category in categories && it.category != RoadAlertCategory.TRAFFIC_JAM
+        }
+        val alert = alertProximity.nextAlert(
+            position = position,
+            candidates = alerts,
+            thresholdMeters = alertDistance.meters.toDouble(),
+            idOf = RoadAlert::id,
+            locationOf = RoadAlert::location,
+            nowMillis = nowMillis(),
+        ) ?: return
+        alertVoice.announceRoadAlert(alert.category)
+    }
+
+    private data class LocationSnapshot(
+        val userLocation: UserLocation? = null,
+        val driveState: DriveState = DriveState(),
+    )
+
+    private data class AlertSelectionState(
+        val settings: AppSettings,
+        val feed: AlertFeed,
+        val selected: AlertDetails?,
+    )
+
+    private data class CameraSelectionState(
+        val cameras: List<DeFlockCamera>,
+        val selected: DeFlockCamera?,
+    )
+
+    private data class MapSelectionState(
+        val alertSelection: AlertSelectionState,
+        val cameraSelection: CameraSelectionState,
+    )
+
+    private data class MapSafetyPrefs(
+        val alertCategories: Set<RoadAlertCategory>,
+        val deFlockEnabled: Boolean,
+        val alertVoiceEnabled: Boolean,
+        val alertDistance: AlertDistance,
+    )
+
+    private companion object {
+        const val STOP_TIMEOUT_MILLIS = 5_000L
+        const val ALERT_POLL_INTERVAL_MILLIS = 15_000L
+        const val MIN_ALERT_REQUEST_INTERVAL_MILLIS = 8_000L
+        const val ALERT_STILL_REFRESH_MILLIS = 60_000L
+        const val ALERT_REQUERY_DISTANCE_METERS = 2_500.0
+        const val CAMERA_POLL_INTERVAL_MILLIS = 15_000L
+    }
+}

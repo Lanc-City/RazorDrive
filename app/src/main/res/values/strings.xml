@@ -1,0 +1,142 @@
+<resources>
+    <string name="app_name">RazorDrive</string>
+
+    <!-- Welcome screen -->
+    <string name="welcome_tagline">Navigation without an account or an API key</string>
+    <string name="welcome_feature_search_title">Free place search</string>
+    <string name="welcome_feature_search_body">Search places with no account and no API key. Google first, with Photon and Nominatim as fallback.</string>
+    <string name="welcome_feature_routes_title">Driving-only routes</string>
+    <string name="welcome_feature_routes_body">Get routes made for driving, with alternatives when they are available.</string>
+    <string name="welcome_feature_alerts_title">Live alerts</string>
+    <string name="welcome_feature_alerts_body">Turn-by-turn guidance and alerts, sent as notifications while you drive.</string>
+    <string name="welcome_privacy_title">Privacy and data</string>
+    <string name="welcome_permissions_title">Permissions</string>
+    <string name="welcome_location_title">Location</string>
+    <string name="welcome_location_body">Center the map on you and switch to the driving view when you move.</string>
+    <string name="welcome_location_denied">Location is off. You can still use the map and search, and allow it later in Android Settings.</string>
+    <string name="welcome_allow_location">Allow location</string>
+    <string name="welcome_notifications_title">Notifications</string>
+    <string name="welcome_notifications_body">Turn-by-turn guidance and live alerts while you drive.</string>
+    <string name="welcome_notifications_denied">Notifications are off. You can allow them later in Android Settings.</string>
+    <string name="welcome_allow_notifications">Allow notifications</string>
+    <string name="welcome_permission_allowed">Allowed</string>
+    <string name="welcome_get_started">Get started</string>
+    <string name="welcome_permissions_optional">You can skip permissions now and allow them later in Android Settings.</string>
+
+    <!-- Map screen -->
+    <string name="search_hint">Where to?</string>
+    <string name="search_clear">Clear search</string>
+    <string name="open_settings">Settings</string>
+    <string name="recenter_map">Re-center map</string>
+
+    <!-- Place search -->
+    <string name="search_searching">Searching…</string>
+    <string name="search_no_results">No places found for "%1$s"</string>
+    <string name="search_error_network">Could not reach the search service. Check your connection and try again.</string>
+    <string name="search_error_fallback_disabled">Photon did not answer. Turn on Search fallback in Settings to try Nominatim.</string>
+    <string name="search_fallback_note">Results from Nominatim fallback</string>
+    <string name="search_google_fallback_note">Google did not answer. Results from Photon.</string>
+    <string name="place_type_food">Food and drink</string>
+    <string name="place_type_shopping">Shopping</string>
+    <string name="place_type_lodging">Lodging</string>
+    <string name="place_type_travel">Travel</string>
+    <string name="place_type_park">Park or recreation</string>
+    <string name="place_type_place">Place</string>
+
+    <!-- Route preview -->
+    <string name="route_searching">Finding driving routes…</string>
+    <string name="route_error_network">Could not load driving routes. Check your connection and try again.</string>
+    <string name="route_error_no_route">No driving route found to this place.</string>
+    <string name="route_retry">Try again</string>
+    <string name="route_close">Close route preview</string>
+    <string name="route_start">Start</string>
+    <string name="route_attribution">Driving routes by OSRM · Data © OpenStreetMap contributors</string>
+
+    <!-- Active navigation -->
+    <string name="navigation_end">End</string>
+    <string name="navigation_remaining_distance">%1$s remaining</string>
+    <string name="navigation_follow_route">Follow the route</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="navigate_up">Back</string>
+    <string name="section_appearance">Appearance</string>
+    <string name="theme_mode">Theme</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="dynamic_color">Dynamic color</string>
+    <string name="dynamic_color_summary">Use colors from your wallpaper on Android 12 and later</string>
+    <string name="section_map">Map</string>
+    <string name="map_style">Map style</string>
+    <string name="map_style_day">Day</string>
+    <string name="map_style_day_description">Bright, light map for daytime</string>
+    <string name="map_style_dusk">Dusk</string>
+    <string name="map_style_dusk_description">Dark slate map for low light</string>
+    <string name="map_style_google">Google</string>
+    <string name="map_style_google_description">Dark teal map with a Google-style palette</string>
+    <string name="map_style_night">Night</string>
+    <string name="map_style_night_description">Deep dark map for night driving</string>
+    <string name="buildings_3d">3D buildings</string>
+    <string name="buildings_3d_summary">Show buildings as 3D shapes on the map</string>
+    <string name="section_cameras">Cameras &amp; voice</string>
+    <string name="deflock_cameras">DeFlock cameras</string>
+    <string name="deflock_cameras_summary">Show DeFlock license plate readers from OpenStreetMap on the map</string>
+    <string name="alert_voice_alerts">Voice and chime alerts</string>
+    <string name="alert_voice_alerts_summary">Say short warnings like \"Police ahead\" or \"Camera ahead\" when you approach a Waze alert or DeFlock camera. Plays a chime when voice is not ready.</string>
+    <string name="alert_distance">Alert distance</string>
+    <string name="camera_distance_near">0.25 mi</string>
+    <string name="camera_distance_normal">0.4 mi</string>
+    <string name="camera_distance_early">0.5 mi</string>
+    <string name="section_search">Search &amp; Privacy</string>
+    <string name="use_without_google">Use without Google</string>
+    <string name="use_without_google_summary">Skip Google search. Use Photon, Nominatim, and OSRM only. Live Waze reports turn off.</string>
+    <string name="search_mode_google_fallback">Search now: Google first, then Photon and Nominatim.</string>
+    <string name="search_mode_google_photon">Search now: Google first, then Photon.</string>
+    <string name="search_mode_photon_fallback">Search now: Photon first, then Nominatim.</string>
+    <string name="search_mode_photon_only">Search now: Photon only.</string>
+    <string name="search_fallback">Search fallback</string>
+    <string name="search_fallback_summary">Use Nominatim when Photon gives no results or does not respond</string>
+    <string name="section_alerts">Waze Alerts</string>
+    <string name="alerts_enabled">Live Waze reports</string>
+    <string name="alerts_enabled_summary">Anonymous Waze alerts, traffic, and closures on the map</string>
+    <string name="alerts_blocked_summary">Off while Use without Google is on. No Waze requests are sent.</string>
+    <string name="alert_police">Police and speed traps</string>
+    <string name="alert_police_summary">Police cars, speed traps, and speed cameras</string>
+    <string name="alert_crashes">Crashes</string>
+    <string name="alert_crashes_summary">Crashes and accidents</string>
+    <string name="alert_hazards">Hazards</string>
+    <string name="alert_hazards_summary">Pot holes, bad weather, and objects on the road</string>
+    <string name="alert_roadworks">Roadworks</string>
+    <string name="alert_roadworks_summary">Construction and road work</string>
+    <string name="alert_closures">Road closures</string>
+    <string name="alert_closures_summary">Closed roads and lanes</string>
+    <string name="alert_traffic_jams">Traffic jams</string>
+    <string name="alert_traffic_jams_summary">Slow and stopped traffic on the map</string>
+
+    <!-- Live report details -->
+    <string name="alert_title_police">Police</string>
+    <string name="alert_title_speed_camera">Speed camera</string>
+    <string name="alert_title_crash">Crash</string>
+    <string name="alert_title_hazard">Hazard</string>
+    <string name="alert_title_roadworks">Roadworks</string>
+    <string name="alert_title_closure">Road closure</string>
+    <string name="alert_title_traffic_jam">Traffic jam</string>
+    <string name="alert_distance_away">%1$s away</string>
+    <string name="alert_details_dismiss">Close alert</string>
+    <string name="camera_deflock_title">License plate reader</string>
+    <string name="camera_deflock_subtitle">DeFlock camera</string>
+    <string name="camera_deflock_note">DeFlock license plate reader from OpenStreetMap</string>
+    <string name="camera_details_dismiss">Close camera</string>
+    <string name="camera_ahead_speech">Camera ahead</string>
+    <string name="alert_speech_police">Police ahead</string>
+    <string name="alert_speech_speed_camera">Speed camera ahead</string>
+    <string name="alert_speech_crash">Crash ahead</string>
+    <string name="alert_speech_hazard">Hazard ahead</string>
+    <string name="alert_speech_roadworks">Construction ahead</string>
+    <string name="alert_speech_closure">Road closure ahead</string>
+    <string name="alert_speech_traffic_jam">Traffic jam ahead</string>
+
+    <!-- Android Auto -->
+    <string name="auto_placeholder_body">RazorDrive navigation on your car display is coming in a later milestone.</string>
+</resources>
