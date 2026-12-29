@@ -37,7 +37,10 @@ fun MapActionButton(
     }
 }
 
-/** Bottom-right button that returns the camera to the current location and heading. */
+/**
+ * Floating button, shown while the camera is not following the puck, that smoothly returns the
+ * camera to the current location and heading.
+ */
 @Composable
 fun RecenterButton(
     onClick: () -> Unit,

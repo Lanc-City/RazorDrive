@@ -121,5 +121,7 @@ class WelcomeViewModelTest {
         override suspend fun setAlertVoiceEnabled(enabled: Boolean) = throw IOException("disk full")
 
         override suspend fun setAlertDistance(distance: AlertDistance) = throw IOException("disk full")
+
+        override suspend fun setSpeedLimitWarning(enabled: Boolean) = throw IOException("disk full")
     }
 }

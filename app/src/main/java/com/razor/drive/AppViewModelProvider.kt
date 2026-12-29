@@ -5,6 +5,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.razor.drive.ui.map.MapViewModel
+import com.razor.drive.ui.map.SavedPlacesViewModel
 import com.razor.drive.ui.onboarding.WelcomeViewModel
 import com.razor.drive.ui.search.SearchViewModel
 import com.razor.drive.ui.settings.SettingsViewModel
@@ -27,8 +28,12 @@ object AppViewModelProvider {
                 locationSource = container.locationSource,
                 alertRepository = container.roadAlertRepository,
                 deFlockRepository = container.deFlockCameraRepository,
+                speedLimitRepository = container.speedLimitRepository,
                 alertVoice = container.alertVoice,
             )
+        }
+        initializer {
+            SavedPlacesViewModel(razorDriveApplication().container.savedPlacesRepository)
         }
         initializer {
             val container = razorDriveApplication().container
@@ -36,6 +41,7 @@ object AppViewModelProvider {
                 placeSearchRepository = container.placeSearchRepository,
                 routingService = container.routingService,
                 settingsRepository = container.settingsRepository,
+                navigationVoice = container.navigationVoice,
             )
         }
     }

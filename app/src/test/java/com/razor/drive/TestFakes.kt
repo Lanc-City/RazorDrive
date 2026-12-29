@@ -7,8 +7,11 @@ import com.razor.drive.data.alerts.RoadAlertRepository
 import com.razor.drive.data.location.LocationFix
 import com.razor.drive.data.location.LocationSource
 import com.razor.drive.data.places.PlaceSearchService
+import com.razor.drive.data.places.SavedPlacesRepository
+import com.razor.drive.data.roads.SpeedLimitRepository
 import com.razor.drive.data.routing.RoutingService
 import com.razor.drive.data.voice.AlertVoice
+import com.razor.drive.data.voice.NavigationVoice
 import com.razor.drive.model.AlertDistance
 import com.razor.drive.model.AlertFeed
 import com.razor.drive.model.AppSettings
@@ -17,11 +20,15 @@ import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.MapStyle
 import com.razor.drive.model.PlaceResult
+import com.razor.drive.model.PlaceShortcut
 import com.razor.drive.model.PlaceType
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.model.RouteStep
+import com.razor.drive.model.SavedPlaces
+import com.razor.drive.model.mergeRecent
 import com.razor.drive.model.SearchProvider
+import kotlinx.coroutines.CancellationException
 import com.razor.drive.model.ThemeMode
 import com.razor.drive.model.TrafficJam
 import kotlinx.coroutines.flow.Flow
@@ -41,11 +48,19 @@ class FakePlaceSearchService(
     /** Optional hook to hold a search in flight, so tests can check the UI while it runs. */
     var beforeReturn: (suspend () -> Unit)? = null
 
+    /** When true, a cancelled call keeps running and returns its reply, like a late answer. */
+    var ignoreCancellation: Boolean = false
+
     override suspend fun search(query: String, bias: GeoPoint, limit: Int): List<PlaceResult> {
         calls += query to bias
-        beforeReturn?.invoke()
+        val reply = results
+        try {
+            beforeReturn?.invoke()
+        } catch (error: CancellationException) {
+            if (!ignoreCancellation) throw error
+        }
         error?.let { throw it }
-        return results
+        return reply
     }
 }
 
@@ -55,9 +70,26 @@ class FakeRoutingService(
     var error: Exception? = null,
 ) : RoutingService {
     val calls = mutableListOf<Pair<GeoPoint, GeoPoint>>()
+    val originHeadings = mutableListOf<Float?>()
 
-    override suspend fun drivingRoutes(origin: GeoPoint, destination: GeoPoint): List<DrivingRoute> {
+    /** Optional hook to hold a route request in flight, so tests can check the UI while it runs. */
+    var beforeReturn: (suspend () -> Unit)? = null
+
+    /** When true, a cancelled call keeps running and returns its reply, like a late answer. */
+    var ignoreCancellation: Boolean = false
+
+    override suspend fun drivingRoutes(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        originHeadingDegrees: Float?,
+    ): List<DrivingRoute> {
         calls += origin to destination
+        originHeadings += originHeadingDegrees
+        try {
+            beforeReturn?.invoke()
+        } catch (error: CancellationException) {
+            if (!ignoreCancellation) throw error
+        }
         error?.let { throw it }
         return routes
     }
@@ -136,6 +168,45 @@ class FakeSettingsRepository(
     override suspend fun setAlertDistance(distance: AlertDistance) {
         settings.value = settings.value.copy(alertDistance = distance)
     }
+
+    override suspend fun setSpeedLimitWarning(enabled: Boolean) {
+        settings.value = settings.value.copy(speedLimitWarning = enabled)
+    }
+}
+
+/** In-memory [SpeedLimitRepository] that records lookups and returns a preset limit. */
+class FakeSpeedLimitRepository(
+    var limitMph: Int? = null,
+) : SpeedLimitRepository {
+    val requests = mutableListOf<GeoPoint>()
+    var clearCount: Int = 0
+        private set
+
+    override suspend fun limitMphNear(position: GeoPoint): Int? {
+        requests += position
+        return limitMph
+    }
+
+    override fun clear() {
+        clearCount++
+    }
+}
+
+/** In-memory [SavedPlacesRepository] backed by a [MutableStateFlow]. */
+class FakeSavedPlacesRepository(initial: SavedPlaces = SavedPlaces()) : SavedPlacesRepository {
+    override val savedPlaces = MutableStateFlow(initial)
+
+    override suspend fun addRecent(place: PlaceResult) {
+        savedPlaces.value = savedPlaces.value.copy(recents = mergeRecent(savedPlaces.value.recents, place))
+    }
+
+    override suspend fun setShortcut(shortcut: PlaceShortcut, place: PlaceResult?) {
+        val current = savedPlaces.value
+        savedPlaces.value = when (shortcut) {
+            PlaceShortcut.HOME -> current.copy(home = place)
+            PlaceShortcut.WORK -> current.copy(work = place)
+        }
+    }
 }
 
 /** In-memory [RoadAlertRepository] that records refresh calls and returns a preset feed. */
@@ -171,6 +242,29 @@ class FakeDeFlockCameraRepository : DeFlockCameraRepository {
 
     override fun clear() {
         clearCount++
+    }
+}
+
+/** [NavigationVoice] that records preparation, spoken instructions, and stops. */
+class FakeNavigationVoice : NavigationVoice {
+    data class Spoken(val text: String, val delayMillis: Long)
+
+    val spoken = mutableListOf<Spoken>()
+    var prepareCount: Int = 0
+        private set
+    var stopCount: Int = 0
+        private set
+
+    override fun prepare() {
+        prepareCount++
+    }
+
+    override fun speak(text: String, delayMillis: Long) {
+        spoken += Spoken(text, delayMillis)
+    }
+
+    override fun stop() {
+        stopCount++
     }
 }
 

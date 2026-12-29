@@ -74,6 +74,8 @@ class OsrmResponseParserTest {
         assertEquals("At the roundabout, take exit 2 onto US 101", steps[3].instruction)
         assertEquals(ManeuverIcon.ROUNDABOUT, steps[3].icon)
         assertEquals("US 101", steps[3].roadName)
+        assertEquals("US 101", steps[3].ref)
+        assertEquals("", steps[0].ref)
         assertEquals("Arrive at destination", steps[4].instruction)
         assertEquals(ManeuverIcon.ARRIVE, steps[4].icon)
         assertTrue(routes[1].steps.isEmpty())

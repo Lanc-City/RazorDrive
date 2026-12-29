@@ -6,7 +6,10 @@ import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RouteStep
 import com.razor.drive.model.instructionFor
 import com.razor.drive.model.maneuverIconFor
+import com.razor.drive.model.normalizeBearing
 import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,8 +24,16 @@ interface RoutingService {
      * Requests driving-only routes from [origin] to [destination], with alternatives enabled.
      * Returns the fastest route first. Returns an empty list when no route exists.
      * Throws on network or response format errors.
+     *
+     * @param originHeadingDegrees Travel direction at [origin], in degrees clockwise from north, or
+     *   null when the device has no bearing. Services may use it to choose the departure road in
+     *   the driver's direction, for example when rerouting from a cross street.
      */
-    suspend fun drivingRoutes(origin: GeoPoint, destination: GeoPoint): List<DrivingRoute>
+    suspend fun drivingRoutes(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        originHeadingDegrees: Float? = null,
+    ): List<DrivingRoute>
 }
 
 /**
@@ -35,21 +46,44 @@ class OsrmRoutingService(
     private val baseUrl: String = "https://router.project-osrm.org",
 ) : RoutingService {
 
-    override suspend fun drivingRoutes(origin: GeoPoint, destination: GeoPoint): List<DrivingRoute> =
-        withContext(ioDispatcher) {
-            val coordinates = listOf(origin, destination).joinToString(";") { point ->
-                "${format(point.longitude)},${format(point.latitude)}"
-            }
-            val url = "$baseUrl/route/v1/driving/$coordinates".toHttpUrl().newBuilder()
-                .addQueryParameter("alternatives", "true")
-                .addQueryParameter("overview", "full")
-                .addQueryParameter("geometries", "geojson")
-                .addQueryParameter("steps", "true")
-                .build()
-            OsrmResponseParser.parse(http.get(url))
+    override suspend fun drivingRoutes(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        originHeadingDegrees: Float?,
+    ): List<DrivingRoute> = withContext(ioDispatcher) {
+        val coordinates = listOf(origin, destination).joinToString(";") { point ->
+            "${format(point.longitude)},${format(point.latitude)}"
         }
+        val baseRequest = "$baseUrl/route/v1/driving/$coordinates".toHttpUrl().newBuilder()
+            .addQueryParameter("alternatives", "true")
+            .addQueryParameter("overview", "full")
+            .addQueryParameter("geometries", "geojson")
+            .addQueryParameter("steps", "true")
+        val heading = originHeadingDegrees?.takeIf { it.isFinite() }
+        if (heading == null) {
+            OsrmResponseParser.parse(http.get(baseRequest.build()))
+        } else {
+            val bearing = normalizeBearing(heading.toDouble()).roundToInt() % 360
+            val headingRequest = baseRequest.build().newBuilder()
+                .addQueryParameter("bearings", "$bearing,$BEARING_RANGE_DEGREES;")
+                .build()
+            try {
+                OsrmResponseParser.parse(http.get(headingRequest))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Some servers reject the bearings option. Rerouting must still work without it.
+                OsrmResponseParser.parse(http.get(baseRequest.build()))
+            }
+        }
+    }
 
     private fun format(value: Double): String = String.format(Locale.US, "%.6f", value)
+
+    private companion object {
+        /** Degrees on each side of the origin heading that OSRM may use to snap the departure road. */
+        const val BEARING_RANGE_DEGREES = 60
+    }
 }
 
 /** Parses an OSRM `/route/v1` response requested with GeoJSON geometry and turn-by-turn steps. */
@@ -113,7 +147,8 @@ object OsrmResponseParser {
         if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return null
         val type = maneuver.optText("type")
         val modifier = maneuver.optText("modifier")
-        val roadName = step.optText("name").ifEmpty { step.optText("ref") }
+        val ref = step.optText("ref")
+        val roadName = step.optText("name").ifEmpty { ref }
         val exitNumber = if (maneuver.isNull("exit")) 0 else maneuver.optInt("exit", 0)
         return RouteStep(
             id = id,
@@ -123,6 +158,7 @@ object OsrmResponseParser {
             distanceMeters = step.optDouble("distance", 0.0).coerceAtLeast(0.0),
             durationSeconds = step.optDouble("duration", 0.0).coerceAtLeast(0.0),
             roadName = roadName,
+            ref = ref,
         )
     }
 

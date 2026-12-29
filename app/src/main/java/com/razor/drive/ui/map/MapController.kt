@@ -3,6 +3,7 @@ package com.razor.drive.ui.map
 import android.content.Context
 import android.graphics.PointF
 import android.graphics.RectF
+import com.razor.drive.R
 import com.razor.drive.model.CameraPose
 import com.razor.drive.model.DeFlockCamera
 import com.razor.drive.model.DrivingRoute
@@ -11,8 +12,8 @@ import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.model.TrafficJam
 import com.razor.drive.model.destinationPoint
+import kotlin.math.roundToInt
 import org.maplibre.android.geometry.LatLng
-import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.expressions.Expression
@@ -37,6 +38,10 @@ import org.maplibre.geojson.Polygon
  * Overlay layers are drawn on top of the loaded style and are added again after every style
  * change (day, dusk, google, night). Alert pins, jam lines, and DeFlock camera pins sit above the
  * route overlay (jam lines stay below the route lines), and the location puck stays above everything.
+ *
+ * In the route preview the selected route is drawn thick in the route color and the other routes
+ * are drawn thin and quiet. Each route carries a duration and distance bubble, and a tap on an
+ * alternative route line or bubble reports that route through [onRouteTapped] so it can be selected.
  */
 class MapController(private val map: MapLibreMap, private val context: Context) {
 
@@ -54,6 +59,12 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
 
     /** Called on the main thread with the camera id when the user taps a DeFlock camera pin. */
     var onCameraTapped: ((String) -> Unit)? = null
+
+    /** Called on the main thread with the route id when the user taps a route line or route bubble. */
+    var onRouteTapped: ((String) -> Unit)? = null
+
+    /** Badge images added to the current style by the route overlay. */
+    private val badgeImageIds = HashSet<String>()
 
     /** Applies RazorDrive defaults to the MapLibre UI and zoom limits. Call once, right after map creation. */
     fun configureUi() {
@@ -149,6 +160,21 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
     }
 
     /**
+     * Moves the puck between fixes without rebuilding the accuracy circle. The accuracy circle and
+     * the palette are refreshed by [setLocationPuck] whenever a new fix or palette arrives.
+     */
+    fun setLocationPuckPosition(puck: LocationPuckState) {
+        locationPuck = puck
+        val style = loadedStyle ?: return
+        if (style.getLayer(LAYER_PUCK_DOT) == null) {
+            addLocationPuck(style, puck)
+            return
+        }
+        style.getSourceAs<GeoJsonSource>(SOURCE_PUCK_HEADING)?.setGeoJson(headingCollection(puck))
+        style.getSourceAs<GeoJsonSource>(SOURCE_PUCK_DOT)?.setGeoJson(dotCollection(puck))
+    }
+
+    /**
      * Camera pose that fits all [routes] inside the part of the screen left free by [paddingPx]
      * (left, top, right, bottom in pixels). The pose is flat and north-up.
      * Returns null when the bounds cannot be computed.
@@ -156,16 +182,13 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
     fun overviewPose(routes: List<DrivingRoute>, paddingPx: IntArray): CameraPose? {
         val points = routes.flatMap { it.geometry }
         if (points.isEmpty()) return null
-        return try {
-            val bounds = LatLngBounds.Builder().apply {
-                points.forEach { point -> include(LatLng(point.latitude, point.longitude)) }
-            }.build()
-            val position = map.getCameraForLatLngBounds(bounds, paddingPx) ?: return null
-            val pose = position.toCameraPose()
-            CameraPose(target = pose.target, zoom = pose.zoom, tilt = 0.0, bearing = 0.0)
-        } catch (_: RuntimeException) {
-            null
-        }
+        return fitBoundsPose(
+            points = points,
+            widthPx = map.width.roundToInt(),
+            heightPx = map.height.roundToInt(),
+            paddingPx = paddingPx,
+            density = context.resources.displayMetrics.density,
+        )
     }
 
     private fun applyBuildings3D(style: Style, enabled: Boolean) {
@@ -181,6 +204,7 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
 
     private fun renderRouteOverlay(style: Style, overlay: RouteOverlayState?) {
         removeRouteOverlay(style)
+        badgeImageIds.clear()
         if (overlay != null) addRouteOverlay(style, overlay)
         // Route layers were just added on top; bring the alerts and the location puck back above them.
         raiseAlertLayers(style)
@@ -197,7 +221,10 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         if (alternatives.isNotEmpty()) {
             style.addSource(GeoJsonSource(SOURCE_ALTERNATIVES, linesFeatureCollection(alternatives)))
         }
-        style.addSource(GeoJsonSource(SOURCE_ORIGIN, pointFeature(preview.origin)))
+        // The origin dot is left out while navigating, where the puck already marks the position.
+        if (overlay.showOrigin) {
+            style.addSource(GeoJsonSource(SOURCE_ORIGIN, pointFeature(preview.origin)))
+        }
         style.addSource(GeoJsonSource(SOURCE_DESTINATION, pointFeature(preview.destination.coordinate)))
 
         // Draw alternatives first, then the selected route on top, then the endpoint markers.
@@ -205,8 +232,8 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
             addLineLayer(style, LAYER_ALTERNATIVE_CASING, SOURCE_ALTERNATIVES, palette.casingColor, width = 8f, opacity = 0.85f)
             addLineLayer(style, LAYER_ALTERNATIVE_LINE, SOURCE_ALTERNATIVES, palette.alternativeRouteColor, width = 4.5f, opacity = 0.85f)
         }
-        addLineLayer(style, LAYER_SELECTED_CASING, SOURCE_SELECTED, palette.casingColor, width = 11f, opacity = 0.95f)
-        addLineLayer(style, LAYER_SELECTED_LINE, SOURCE_SELECTED, palette.selectedRouteColor, width = 6.5f, opacity = 1f)
+        addLineLayer(style, LAYER_SELECTED_CASING, SOURCE_SELECTED, palette.casingColor, width = 12f, opacity = 0.95f)
+        addLineLayer(style, LAYER_SELECTED_LINE, SOURCE_SELECTED, palette.selectedRouteColor, width = 7.5f, opacity = 1f)
 
         style.addLayer(
             CircleLayer(LAYER_DESTINATION, SOURCE_DESTINATION).apply {
@@ -218,16 +245,46 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
                 )
             },
         )
-        style.addLayer(
-            CircleLayer(LAYER_ORIGIN, SOURCE_ORIGIN).apply {
-                setProperties(
-                    PropertyFactory.circleRadius(6.5f),
-                    PropertyFactory.circleColor(palette.originColor),
-                    PropertyFactory.circleStrokeColor(palette.markerStrokeColor),
-                    PropertyFactory.circleStrokeWidth(2.5f),
-                )
-            },
+        if (overlay.showOrigin) {
+            style.addLayer(
+                CircleLayer(LAYER_ORIGIN, SOURCE_ORIGIN).apply {
+                    setProperties(
+                        PropertyFactory.circleRadius(6.5f),
+                        PropertyFactory.circleColor(palette.originColor),
+                        PropertyFactory.circleStrokeColor(palette.markerStrokeColor),
+                        PropertyFactory.circleStrokeWidth(2.5f),
+                    )
+                },
+            )
+        }
+        if (overlay.showBadges) addRouteBadges(style, overlay)
+    }
+
+    /** Draws one duration and distance bubble on every route of the preview. */
+    private fun addRouteBadges(style: Style, overlay: RouteOverlayState) {
+        val badges = routeBadges(overlay.preview)
+        if (badges.isEmpty()) return
+        val palette = overlay.palette
+        val bestLabel = context.getString(R.string.route_best_tag)
+        val features = badges.map { badge ->
+            val imageId = RouteBadgeRenderer.imageId(badge, palette)
+            if (style.getImage(imageId) == null) {
+                style.addImage(imageId, RouteBadgeRenderer.createBadge(context, badge, palette, bestLabel), false)
+            }
+            badgeImageIds += imageId
+            Feature.fromGeometry(Point.fromLngLat(badge.coordinate.longitude, badge.coordinate.latitude)).apply {
+                addStringProperty(PROP_BADGE_IMAGE, imageId)
+                addStringProperty(PROP_ROUTE_ID, badge.routeId)
+            }
+        }
+        style.addSource(GeoJsonSource(SOURCE_ROUTE_BADGES, FeatureCollection.fromFeatures(features).toJson()))
+        val badgesLayer = SymbolLayer(LAYER_ROUTE_BADGES, SOURCE_ROUTE_BADGES).withProperties(
+            PropertyFactory.iconImage(Expression.get(PROP_BADGE_IMAGE)),
+            PropertyFactory.iconAnchor(Property.ICON_ANCHOR_CENTER),
+            PropertyFactory.iconAllowOverlap(true),
+            PropertyFactory.iconIgnorePlacement(true),
         )
+        style.addLayer(badgesLayer)
     }
 
     private fun addLineLayer(
@@ -259,7 +316,7 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
             routes.map { route ->
                 Feature.fromGeometry(
                     LineString.fromLngLats(route.geometry.map { Point.fromLngLat(it.longitude, it.latitude) }),
-                )
+                ).apply { addStringProperty(PROP_ROUTE_ID, route.id) }
             },
         ).toJson()
 
@@ -286,12 +343,45 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
                 return true
             }
         }
-        val callback = onAlertTapped ?: return false
-        val hit = queryAlertTap(point, LAYER_ALERTS, PIN_TAP_PADDING_DP)
-            ?: queryAlertTap(point, LAYER_JAM_LINES, JAM_TAP_PADDING_DP)
-            ?: return false
-        callback(hit)
-        return true
+        val alertCallback = onAlertTapped
+        if (alertCallback != null) {
+            val hit = queryAlertTap(point, LAYER_ALERTS, PIN_TAP_PADDING_DP)
+                ?: queryAlertTap(point, LAYER_JAM_LINES, JAM_TAP_PADDING_DP)
+            if (hit != null) {
+                alertCallback(hit)
+                return true
+            }
+        }
+        val routeCallback = onRouteTapped
+        if (routeCallback != null) {
+            val routeId = queryRouteTap(point)
+            if (routeId != null) {
+                routeCallback(routeId)
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Finds the id of a route line or route bubble around [point] in the preview, or null. */
+    private fun queryRouteTap(point: PointF): String? {
+        if (routeOverlay == null) return null
+        val padding = JAM_TAP_PADDING_DP * context.resources.displayMetrics.density
+        val area = RectF(point.x - padding, point.y - padding, point.x + padding, point.y + padding)
+        val layerIds = listOf(LAYER_ROUTE_BADGES, LAYER_ALTERNATIVE_LINE, LAYER_ALTERNATIVE_CASING)
+        for (layerId in layerIds) {
+            val features = try {
+                map.queryRenderedFeatures(area, layerId)
+            } catch (_: RuntimeException) {
+                // The style can still be settling right after a style switch.
+                emptyList()
+            }
+            val routeId = features.firstNotNullOfOrNull { feature ->
+                feature.getStringProperty(PROP_ROUTE_ID)?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            if (routeId != null) return routeId
+        }
+        return null
     }
 
     /** Finds the id of a DeFlock camera pin around [point], or null when no pin is there. */
@@ -596,12 +686,16 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         private const val SOURCE_SELECTED = "razor-route-selected"
         private const val SOURCE_ORIGIN = "razor-route-origin"
         private const val SOURCE_DESTINATION = "razor-route-destination"
+        private const val SOURCE_ROUTE_BADGES = "razor-route-badges"
         private const val LAYER_ALTERNATIVE_CASING = "razor-route-alternative-casing"
         private const val LAYER_ALTERNATIVE_LINE = "razor-route-alternative-line"
         private const val LAYER_SELECTED_CASING = "razor-route-selected-casing"
         private const val LAYER_SELECTED_LINE = "razor-route-selected-line"
         private const val LAYER_ORIGIN = "razor-route-origin-marker"
         private const val LAYER_DESTINATION = "razor-route-destination-marker"
+        private const val LAYER_ROUTE_BADGES = "razor-route-badges-layer"
+        private const val PROP_ROUTE_ID = "routeId"
+        private const val PROP_BADGE_IMAGE = "badgeImage"
 
         private val ROUTE_LAYERS = listOf(
             LAYER_ALTERNATIVE_CASING,
@@ -610,8 +704,15 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
             LAYER_SELECTED_LINE,
             LAYER_ORIGIN,
             LAYER_DESTINATION,
+            LAYER_ROUTE_BADGES,
         )
-        private val ROUTE_SOURCES = listOf(SOURCE_ALTERNATIVES, SOURCE_SELECTED, SOURCE_ORIGIN, SOURCE_DESTINATION)
+        private val ROUTE_SOURCES = listOf(
+            SOURCE_ALTERNATIVES,
+            SOURCE_SELECTED,
+            SOURCE_ORIGIN,
+            SOURCE_DESTINATION,
+            SOURCE_ROUTE_BADGES,
+        )
 
         // Live road report sources and layers. Layers are listed bottom to top.
         private const val SOURCE_JAM_LINES = "razor-alert-jams"

@@ -1,11 +1,13 @@
 package com.razor.drive.ui.map
 
 import android.view.Choreographer
+import com.razor.drive.model.CameraMode
 import com.razor.drive.model.CameraPose
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.approach
 import com.razor.drive.model.isCloseTo
 import kotlin.math.exp
+import kotlin.math.roundToInt
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
@@ -17,6 +19,12 @@ import org.maplibre.android.maps.MapLibreMap
  * Every display frame the camera covers a fixed fraction of the remaining distance (exponential
  * smoothing). Motion therefore starts immediately, eases out, and turns headings the short way. The
  * frame loop stops by itself when the camera reaches the target pose.
+ *
+ * In the driving view the map viewport gets asymmetric top and right padding from
+ * [drivingViewportPadding], so the camera target (the location puck) rests low on the screen at
+ * [CameraTuning.drivingAnchorFraction] of its height and slightly left of center. The road ahead
+ * fills the upper and middle screen, clear of the trip bar and the bottom-right speed HUD. Browsing
+ * and route overviews use the plain center.
  */
 class MapCameraAnimator(
     private val map: MapLibreMap,
@@ -30,6 +38,7 @@ class MapCameraAnimator(
     private var lastTransitionId: Long = controller.transitionId
     private var lastFrameNanos: Long = 0L
     private var running: Boolean = false
+    private var appliedPadding: IntArray = intArrayOf(0, 0, 0, 0)
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos -> onFrame(frameTimeNanos) }
 
@@ -85,6 +94,7 @@ class MapCameraAnimator(
         } else {
             controller.tuning.followTimeConstantSeconds
         }
+        applyViewportPadding()
         if (running) return
         if (current.isCloseTo(target)) {
             current = target
@@ -119,6 +129,27 @@ class MapCameraAnimator(
             running = true
             choreographer.postFrameCallback(frameCallback)
         }
+    }
+
+    /**
+     * Pads the viewport in the driving view so the camera target (the puck) sits low on the screen
+     * and left of the bottom-right speed HUD: top padding moves the target down and right padding
+     * moves it left. Any other view keeps zero padding, so the target stays in the middle of the map.
+     */
+    @Suppress("DEPRECATION") // MapLibre 13 still ships only this int-based setPadding; it has no replacement yet.
+    private fun applyViewportPadding() {
+        val padding = if (controller.anchorsPuck) {
+            drivingViewportPadding(
+                widthPx = map.width.roundToInt(),
+                heightPx = map.height.roundToInt(),
+                tuning = controller.tuning,
+            )
+        } else {
+            intArrayOf(0, 0, 0, 0)
+        }
+        if (padding.contentEquals(appliedPadding)) return
+        appliedPadding = padding
+        map.setPadding(padding[0], padding[1], padding[2], padding[3])
     }
 
     private fun stop() {

@@ -10,6 +10,13 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- TextToSpeech binds to the speech engine. Android 11+ hides it without this query. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <!-- Android Auto is optional: the phone app works without a car templates host. -->
     <uses-feature
         android:name="android.software.car.templates_host"

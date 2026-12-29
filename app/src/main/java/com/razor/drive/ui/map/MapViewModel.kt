@@ -8,6 +8,7 @@ import com.razor.drive.data.alerts.DeFlockCameraRepository
 import com.razor.drive.data.alerts.RoadAlertRepository
 import com.razor.drive.data.location.LocationFix
 import com.razor.drive.data.location.LocationSource
+import com.razor.drive.data.roads.SpeedLimitRepository
 import com.razor.drive.data.voice.AlertVoice
 import com.razor.drive.model.AlertDistance
 import com.razor.drive.model.AlertFeed
@@ -58,6 +59,8 @@ data class MapUiState(
     val deFlockCameras: List<DeFlockCamera> = emptyList(),
     /** DeFlock camera picked on the map for the details card, or null when no card is open. */
     val selectedCamera: DeFlockCamera? = null,
+    /** Posted speed limit in miles per hour for the current road, or null when unknown. */
+    val speedLimitMph: Int? = null,
 )
 
 /**
@@ -78,6 +81,10 @@ data class MapUiState(
  * every location fix, [ProximityAlertTracker] checks the enabled DeFlock cameras and the enabled
  * Waze alerts against the driver, and [alertVoice] speaks a short warning once per camera or alert
  * within the selected alert distance. Traffic jam lines are never announced.
+ *
+ * The posted speed limit under the driver comes from [speedLimitRepository] while location updates
+ * are active. Each fix wakes the lookup, and the repository reuses cached roads so the HUD updates
+ * smoothly without a request on every fix.
  */
 class MapViewModel(
     settingsRepository: SettingsRepository,
@@ -85,6 +92,7 @@ class MapViewModel(
     private val locationSource: LocationSource,
     private val alertRepository: RoadAlertRepository,
     private val deFlockRepository: DeFlockCameraRepository,
+    private val speedLimitRepository: SpeedLimitRepository,
     private val alertVoice: AlertVoice,
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
@@ -101,10 +109,13 @@ class MapViewModel(
     private val cameraWake = Channel<Unit>(Channel.CONFLATED)
     private val cameraProximity = ProximityAlertTracker(nowMillis)
     private val alertProximity = ProximityAlertTracker(nowMillis)
+    private val speedLimitMph = MutableStateFlow<Int?>(null)
+    private val speedLimitWake = Channel<Unit>(Channel.CONFLATED)
 
     private var locationJob: Job? = null
     private var alertJob: Job? = null
     private var deFlockJob: Job? = null
+    private var speedLimitJob: Job? = null
     private var locationUpdatesActive: Boolean = false
 
     @Volatile
@@ -183,26 +194,33 @@ class MapViewModel(
         cameraState,
     ) { alerts, cameras -> MapSelectionState(alertSelection = alerts, cameraSelection = cameras) }
 
+    /** Recenter request count and map center boxed together for the UI state combine. */
+    private val recenterAndCenter: Flow<Pair<Int, GeoPoint?>> = combine(
+        recenterRequests,
+        mapCenter,
+    ) { recenter, center -> recenter to center }
+
     val uiState: StateFlow<MapUiState> = combine(
         mapSelectionState,
         styleJson,
         driveInput,
-        recenterRequests,
-        mapCenter,
-    ) { selection, json, snapshot, recenter, center ->
+        speedLimitMph,
+        recenterAndCenter,
+    ) { selection, json, snapshot, limit, recenterCenter ->
         val alertSelection = selection.alertSelection
         MapUiState(
             settings = alertSelection.settings,
             styleJson = json,
             driveState = snapshot.driveState,
-            recenterRequest = recenter,
-            mapCenter = center,
+            recenterRequest = recenterCenter.first,
+            mapCenter = recenterCenter.second,
             userLocation = snapshot.userLocation,
             alerts = alertSelection.feed.alerts,
             trafficJams = alertSelection.feed.jams,
             selectedAlert = alertSelection.selected,
             deFlockCameras = selection.cameraSelection.cameras,
             selectedCamera = selection.cameraSelection.selected,
+            speedLimitMph = limit,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -223,6 +241,7 @@ class MapViewModel(
         }
         ensureAlertJob(wake = false)
         ensureDeFlockJob(wake = false)
+        ensureSpeedLimitJob()
     }
 
     /**
@@ -237,6 +256,8 @@ class MapViewModel(
         alertJob = null
         deFlockJob?.cancel()
         deFlockJob = null
+        speedLimitJob?.cancel()
+        speedLimitJob = null
     }
 
     /** Re-engages camera following. */
@@ -252,11 +273,12 @@ class MapViewModel(
         mapCenter.value = center
         if (alertJob?.isActive == true) alertWake.trySend(Unit)
         if (deFlockJob?.isActive == true) cameraWake.trySend(Unit)
+        if (speedLimitJob?.isActive == true) speedLimitWake.trySend(Unit)
     }
 
     /**
-     * Marks whether turn-by-turn navigation is active. While active, the camera switches to the
-     * tilted 3D heading-up driving view and stays there even when the user is not moving.
+     * Marks whether turn-by-turn navigation is active. While active, the camera stays in the
+     * tilted 3D heading-up driving view and follows the puck even when the user is not moving.
      */
     fun setNavigating(active: Boolean) {
         navigationActive.value = active
@@ -302,6 +324,7 @@ class MapViewModel(
         )
         evaluateCameraProximity()
         evaluateAlertProximity()
+        if (speedLimitJob?.isActive == true) speedLimitWake.trySend(Unit)
     }
 
     /** Applies stored switch changes to polling and closes cards that are no longer shown. */
@@ -345,6 +368,28 @@ class MapViewModel(
             return
         }
         if (wake) alertWake.trySend(Unit)
+    }
+
+    private fun ensureSpeedLimitJob() {
+        if (!locationUpdatesActive) return
+        if (speedLimitJob?.isActive != true) {
+            speedLimitJob = viewModelScope.launch { speedLimitPollLoop() }
+        }
+    }
+
+    /**
+     * Timer loop for the posted speed limit. Each pass asks [speedLimitRepository] for the limit at
+     * the device location (map center when no fix exists), then waits for the next fix, map pan, or
+     * [SPEED_LIMIT_POLL_INTERVAL_MILLIS]. Cached roads make most passes free of network work.
+     */
+    private suspend fun speedLimitPollLoop() {
+        while (currentCoroutineContext().isActive) {
+            val center = location.value.userLocation?.coordinate ?: mapCenter.value
+            if (center != null) {
+                speedLimitMph.value = speedLimitRepository.limitMphNear(center)
+            }
+            withTimeoutOrNull(SPEED_LIMIT_POLL_INTERVAL_MILLIS) { speedLimitWake.receive() }
+        }
     }
 
     private fun ensureDeFlockJob(wake: Boolean) {
@@ -497,5 +542,6 @@ class MapViewModel(
         const val ALERT_STILL_REFRESH_MILLIS = 60_000L
         const val ALERT_REQUERY_DISTANCE_METERS = 2_500.0
         const val CAMERA_POLL_INTERVAL_MILLIS = 15_000L
+        const val SPEED_LIMIT_POLL_INTERVAL_MILLIS = 15_000L
     }
 }

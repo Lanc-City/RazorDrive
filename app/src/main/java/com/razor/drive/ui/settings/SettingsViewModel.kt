@@ -92,6 +92,10 @@ class SettingsViewModel(
         viewModelScope.launch { settingsRepository.setAlertDistance(distance) }
     }
 
+    fun setSpeedLimitWarning(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setSpeedLimitWarning(enabled) }
+    }
+
     private companion object {
         const val STOP_TIMEOUT_MILLIS = 5_000L
     }

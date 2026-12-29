@@ -1,6 +1,7 @@
 package com.razor.drive.ui.search
 
 import com.razor.drive.model.DrivingRoute
+import com.razor.drive.model.ManeuverIcon
 import java.util.Locale
 import kotlin.math.ceil
 
@@ -42,4 +43,30 @@ fun formatManeuverDistance(meters: Double): String {
         return "In $roundedFeet ft"
     }
     return "In ${formatMiles(meters / DrivingRoute.METERS_PER_MILE)}"
+}
+
+/** Highest number of named roads listed in the "Via …" line of the route preview sheet. */
+private const val VIA_ROAD_LIMIT = 4
+
+/**
+ * Summarizes the main named roads of [route] in travel order, for example
+ * `US-30 · Arsenal Rd · US-30 E`. The longest road sections are kept, up to [maxRoads], and
+ * repeated neighbors are listed once. Returns null when no step names a road.
+ */
+fun routeViaSummary(route: DrivingRoute, maxRoads: Int = VIA_ROAD_LIMIT): String? {
+    if (maxRoads <= 0) return null
+    val named = route.steps.withIndex().filter { (_, step) ->
+        step.roadName.isNotBlank() && step.icon != ManeuverIcon.ARRIVE
+    }
+    if (named.isEmpty()) return null
+    val main = named
+        .sortedByDescending { (_, step) -> step.distanceMeters }
+        .take(maxRoads)
+        .sortedBy { (index, _) -> index }
+        .map { (_, step) -> step.roadName.trim() }
+        .fold(mutableListOf<String>()) { roads, name ->
+            if (roads.lastOrNull() != name) roads.add(name)
+            roads
+        }
+    return main.joinToString(" · ").ifEmpty { null }
 }

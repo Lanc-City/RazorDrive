@@ -36,6 +36,8 @@ data class AppSettings(
     val alertVoiceEnabled: Boolean = true,
     /** Distance at which an approaching Waze alert or DeFlock camera is announced. */
     val alertDistance: AlertDistance = AlertDistance.NORMAL,
+    /** True to turn the MPH readout red while driving above the posted limit. The limit sign stays static. */
+    val speedLimitWarning: Boolean = true,
 ) {
     /** True when live Waze reports may run. Off while [useWithoutGoogle] is on or [alertsEnabled] is off. */
     val liveWazeReportsActive: Boolean

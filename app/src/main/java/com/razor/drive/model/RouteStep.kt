@@ -24,6 +24,7 @@ enum class ManeuverIcon {
  * @property distanceMeters Length of the road section that follows this maneuver.
  * @property durationSeconds Expected time for the road section that follows this maneuver.
  * @property roadName Name of the road that follows the maneuver. Can be empty.
+ * @property ref Route number of that road, such as `I 10` or `US 30`. Can be empty.
  */
 data class RouteStep(
     val id: String,
@@ -33,6 +34,7 @@ data class RouteStep(
     val distanceMeters: Double,
     val durationSeconds: Double,
     val roadName: String,
+    val ref: String = "",
 )
 
 /**

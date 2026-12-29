@@ -1,6 +1,7 @@
 package com.razor.drive.ui.map
 
 import android.content.Context
+import android.view.Choreographer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -17,6 +18,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.razor.drive.model.CameraPose
+import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.DriveState
 import com.razor.drive.model.GeoPoint
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -24,10 +27,11 @@ import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 
-// Free screen area for the route overview: clear of the search pill and the route card.
-private val OVERVIEW_SIDE_PADDING = 40.dp
-private val OVERVIEW_TOP_PADDING = 132.dp
-private val OVERVIEW_BOTTOM_PADDING = 256.dp
+// Free screen area for the route overview: clear of the top controls (back and settings buttons)
+// and the route preview sheet at the bottom.
+private val OVERVIEW_SIDE_PADDING = 36.dp
+private val OVERVIEW_TOP_PADDING = 104.dp
+private val OVERVIEW_BOTTOM_PADDING = 392.dp
 
 /**
  * Shows the full-screen MapLibre map and connects it to [CameraController] and [MapController].
@@ -38,11 +42,17 @@ private val OVERVIEW_BOTTOM_PADDING = 256.dp
  * @param recenterRequest Increment this value to re-engage camera following.
  * @param routeOverlay Route preview to draw on the map, or null for none. Each new preview request id
  *   moves the camera once to fit all routes.
+ * @param offRoute True while active navigation is off the route. The puck then follows the real
+ *   location fixes instead of snapping back to the old route line.
  * @param locationPuck User-location puck to draw above all map layers, or null for none.
  * @param alertOverlay Live road reports to draw, or null for none.
  * @param onAlertTapped Called with the live road report the user taps on the map.
  * @param onCameraTapped Called with the DeFlock camera id the user taps on the map.
+ * @param onRouteTapped Called with the route id when the user taps a route line or route bubble
+ *   in the preview.
  * @param onMapCenterChanged Called with the map center when the map starts and whenever it settles.
+ * @param onFollowChanged Called when the camera starts or stops following the puck. Following stops
+ *   on a user pan, drag, or zoom gesture and starts again on a recenter request or when driving begins.
  */
 @Composable
 fun MapCanvas(
@@ -51,11 +61,14 @@ fun MapCanvas(
     driveState: DriveState,
     recenterRequest: Int,
     routeOverlay: RouteOverlayState?,
+    offRoute: Boolean = false,
     locationPuck: LocationPuckState?,
     alertOverlay: AlertOverlayState?,
     onAlertTapped: (AlertTap) -> Unit,
     onCameraTapped: (String) -> Unit,
+    onRouteTapped: (String) -> Unit,
     onMapCenterChanged: (GeoPoint) -> Unit,
+    onFollowChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -68,8 +81,10 @@ fun MapCanvas(
     val latestBuildings3D by rememberUpdatedState(buildings3D)
     val latestRouteOverlay = rememberUpdatedState(routeOverlay)
     val latestOnMapCenterChanged = rememberUpdatedState(onMapCenterChanged)
+    val latestOnFollowChanged = rememberUpdatedState(onFollowChanged)
     val latestOnAlertTapped = rememberUpdatedState(onAlertTapped)
     val latestOnCameraTapped = rememberUpdatedState(onCameraTapped)
+    val latestOnRouteTapped = rememberUpdatedState(onRouteTapped)
 
     DisposableEffect(host, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -97,6 +112,8 @@ fun MapCanvas(
             onCameraCenterChanged = { center -> latestOnMapCenterChanged.value(center) },
             onAlertTapped = { tap -> latestOnAlertTapped.value(tap) },
             onCameraTapped = { cameraId -> latestOnCameraTapped.value(cameraId) },
+            onRouteTapped = { routeId -> latestOnRouteTapped.value(routeId) },
+            onFollowChanged = { following -> latestOnFollowChanged.value(following) },
         )
         onDispose { }
     }
@@ -116,29 +133,37 @@ fun MapCanvas(
     }
 
     LaunchedEffect(mapController, locationPuck) {
-        mapController?.setLocationPuck(locationPuck)
+        if (mapController == null) return@LaunchedEffect
+        host.onLocationPuck(locationPuck)
     }
 
     LaunchedEffect(mapController, alertOverlay) {
         mapController?.setAlertOverlay(alertOverlay)
     }
 
-    LaunchedEffect(cameraAnimator, driveState) {
-        val animator = cameraAnimator ?: return@LaunchedEffect
-        host.cameraController.onDriveState(driveState)
-        animator.onDriveStateChanged()
+    // The puck and camera follow the glided position and heading, so both are fed to the host
+    // together. While navigation is active the selected route line guides the puck; while off the
+    // route the puck follows the real fixes instead of the old line.
+    LaunchedEffect(mapController, cameraAnimator, driveState, routeOverlay, offRoute) {
+        if (mapController == null || cameraAnimator == null) return@LaunchedEffect
+        val route = if (driveState.isNavigating) routeOverlay?.preview?.selectedRoute else null
+        host.onDriveInputs(
+            driveState = driveState,
+            route = route,
+            offRoute = offRoute && route != null,
+        )
     }
 
     LaunchedEffect(cameraAnimator, recenterRequest) {
         if (recenterRequest <= 0) return@LaunchedEffect
-        val animator = cameraAnimator ?: return@LaunchedEffect
-        host.cameraController.recenter()
-        animator.onRecenterRequested()
+        if (cameraAnimator == null) return@LaunchedEffect
+        host.recenter()
     }
 
     val overviewRequestId = routeOverlay?.preview?.requestId
-    LaunchedEffect(mapController, cameraAnimator, overviewRequestId) {
-        if (overviewRequestId == null) return@LaunchedEffect
+    val navigating = driveState.isNavigating
+    LaunchedEffect(mapController, cameraAnimator, overviewRequestId, navigating) {
+        if (overviewRequestId == null || navigating) return@LaunchedEffect
         val controller = mapController ?: return@LaunchedEffect
         val animator = cameraAnimator ?: return@LaunchedEffect
         val preview = latestRouteOverlay.value?.preview ?: return@LaunchedEffect
@@ -151,8 +176,7 @@ fun MapCanvas(
             )
         }
         val pose = controller.overviewPose(preview.routes, paddingPx) ?: return@LaunchedEffect
-        host.cameraController.showOverview(pose)
-        animator.onOverviewRequested()
+        host.showOverview(pose)
     }
 
     AndroidView(
@@ -172,15 +196,162 @@ private class MapHost(context: Context) {
     val mapView: MapView = MapView(context).apply { onCreate(null) }
 
     private val lifecycle = MapViewLifecycle(mapView)
+    private val glide = NavGlide()
+    private val choreographer = Choreographer.getInstance()
     private var released = false
     private var mapController: MapController? = null
     private var cameraAnimator: MapCameraAnimator? = null
+    private var rawPuck: LocationPuckState? = null
+    private var rawDriveState: DriveState = DriveState()
+    private var gliding = false
+    private var onFollowChanged: ((Boolean) -> Unit)? = null
+    private var reportedFollowing: Boolean? = null
 
     private val moveStartedListener = MapLibreMap.OnCameraMoveStartedListener { reason ->
+        // Only touches on the map (pan, drag, pinch, rotate, tilt, double tap) break following.
+        // Camera moves made by the app report other reasons and never break it.
         if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
             cameraAnimator?.onUserGestureStarted()
+            syncFollow()
         }
     }
+
+    private val glideFrameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        onGlideFrame(frameTimeNanos)
+    }
+
+    /**
+     * Feeds the latest real location puck. A new fix continues the glide; a palette change only
+     * recolors the puck. A null puck removes it and resets the glide.
+     */
+    fun onLocationPuck(puck: LocationPuckState?) {
+        val controller = mapController ?: return
+        val previous = rawPuck
+        rawPuck = puck
+        if (puck == null) {
+            stopGlideLoop()
+            glide.reset()
+            controller.setLocationPuck(null)
+            return
+        }
+        // A null previous puck is handled through the !hasFix check below.
+        val fixChanged = previous?.location != puck.location || !glide.hasFix
+        if (fixChanged) glide.onFix(puck.location, nowSeconds())
+        if (fixChanged || previous?.palette != puck.palette) {
+            applyGlide(forcePuckRefresh = true)
+        }
+        updateGlideLoop()
+    }
+
+    /** Feeds the latest drive state, navigation flag, active route line, and off-route state. */
+    fun onDriveInputs(driveState: DriveState, route: DrivingRoute?, offRoute: Boolean = false) {
+        rawDriveState = driveState
+        if (mapController == null || cameraAnimator == null) return
+        if (offRoute) {
+            glide.leaveRoute()
+        } else {
+            glide.setRoute(route)
+        }
+        applyGlide(forcePuckRefresh = false)
+        updateGlideLoop()
+    }
+
+    /**
+     * Draws the puck and aims the camera at the current glide frame. The raw fix is used only for
+     * the accuracy radius and the palette. Without a fix, the raw drive state passes straight through.
+     */
+    private fun applyGlide(forcePuckRefresh: Boolean) {
+        val controller = mapController ?: return
+        val puck = rawPuck
+        val frame = glide.current
+        if (puck != null && frame != null) {
+            val glidedLocation = puck.location.copy(
+                coordinate = frame.coordinate,
+                speedMph = frame.speedMph,
+                headingDegrees = frame.headingDegrees,
+            )
+            val glidedPuck = puck.copy(location = glidedLocation)
+            if (forcePuckRefresh) {
+                controller.setLocationPuck(glidedPuck)
+            } else {
+                controller.setLocationPuckPosition(glidedPuck)
+            }
+        }
+        val animator = cameraAnimator ?: return
+        val drive = rawDriveState
+        cameraController.onDriveState(
+            if (frame != null) {
+                drive.copy(
+                    fix = frame.coordinate,
+                    // The raw fix speed is the main driving signal. The steady glide pace stands
+                    // in for devices that report no speed, so the camera enters and stays in the
+                    // 3D driving view while the car moves instead of dropping back to 2D between
+                    // fixes.
+                    speedMph = maxOf(drive.speedMph, frame.speedMph),
+                    headingDegrees = frame.headingDegrees ?: drive.headingDegrees,
+                )
+            } else {
+                drive
+            },
+        )
+        animator.onDriveStateChanged()
+        syncFollow()
+    }
+
+    /** Re-engages following and eases the camera back to the puck at the current tilt and heading. */
+    fun recenter() {
+        cameraController.recenter()
+        cameraAnimator?.onRecenterRequested()
+        syncFollow()
+    }
+
+    /** Moves the camera to an overview pose and pauses following until [recenter]. */
+    fun showOverview(pose: CameraPose) {
+        cameraController.showOverview(pose)
+        cameraAnimator?.onOverviewRequested()
+        syncFollow()
+    }
+
+    /** Tells the UI when the camera starts or stops following the puck. */
+    private fun syncFollow() {
+        val following = cameraController.isFollowing
+        if (following == reportedFollowing) return
+        reportedFollowing = following
+        onFollowChanged?.invoke(following)
+    }
+
+    private fun updateGlideLoop() {
+        val shouldRun = !released && glide.isMoving && mapController != null
+        if (shouldRun == gliding) return
+        if (shouldRun) {
+            gliding = true
+            choreographer.postFrameCallback(glideFrameCallback)
+        } else {
+            stopGlideLoop()
+        }
+    }
+
+    private fun onGlideFrame(frameTimeNanos: Long) {
+        if (!gliding || released) {
+            gliding = false
+            return
+        }
+        glide.advance(frameTimeNanos / NANOS_PER_SECOND)
+        applyGlide(forcePuckRefresh = false)
+        if (glide.isMoving) {
+            choreographer.postFrameCallback(glideFrameCallback)
+        } else {
+            gliding = false
+        }
+    }
+
+    private fun stopGlideLoop() {
+        if (!gliding) return
+        choreographer.removeFrameCallback(glideFrameCallback)
+        gliding = false
+    }
+
+    private fun nowSeconds(): Double = System.nanoTime() / NANOS_PER_SECOND
 
     /**
      * Starts the asynchronous map load.
@@ -189,23 +360,34 @@ private class MapHost(context: Context) {
      * @param onCameraCenterChanged Runs with the map center when the map is ready and after every camera idle.
      * @param onAlertTapped Runs on the main thread when the user taps an alert pin or a jam line.
      * @param onCameraTapped Runs on the main thread when the user taps a DeFlock camera pin.
+     * @param onRouteTapped Runs on the main thread when the user taps a route line or route bubble.
+     * @param onFollowChanged Runs with true when the camera follows the puck again and with false
+     *   after a user gesture or an overview moves it away.
      */
     fun start(
         onReady: (MapController, MapCameraAnimator) -> Unit,
         onCameraCenterChanged: (GeoPoint) -> Unit,
         onAlertTapped: (AlertTap) -> Unit,
         onCameraTapped: (String) -> Unit,
+        onRouteTapped: (String) -> Unit,
+        onFollowChanged: (Boolean) -> Unit,
     ) {
         mapView.getMapAsync { map ->
             if (released) return@getMapAsync
+            this.onFollowChanged = onFollowChanged
             val controller = MapController(map, mapView.context)
             controller.configureUi()
             controller.onAlertTapped = onAlertTapped
             controller.onCameraTapped = onCameraTapped
+            controller.onRouteTapped = onRouteTapped
             map.addOnCameraMoveStartedListener(moveStartedListener)
             map.addOnCameraIdleListener(
                 MapLibreMap.OnCameraIdleListener {
                     cameraAnimator?.onCameraIdle()
+                    // While the glide follows the driver it moves the camera every frame, so idle
+                    // events are not a settled view. The center is reported again at the next stop
+                    // or whenever the driver browses the map by hand.
+                    if (gliding && cameraController.isFollowing) return@OnCameraIdleListener
                     map.cameraPosition.target?.toGeoPointOrNull()?.let(onCameraCenterChanged)
                 },
             )
@@ -220,6 +402,7 @@ private class MapHost(context: Context) {
             mapController = controller
             cameraAnimator = animator
             onCameraCenterChanged(initialPose.target)
+            syncFollow()
             onReady(controller, animator)
         }
     }
@@ -236,11 +419,14 @@ private class MapHost(context: Context) {
     fun release() {
         if (released) return
         released = true
+        stopGlideLoop()
         cameraAnimator?.release()
         cameraAnimator = null
         lifecycle.destroy()
     }
 }
+
+private const val NANOS_PER_SECOND = 1_000_000_000.0
 
 private fun LatLng.toGeoPointOrNull(): GeoPoint? =
     if (latitude in -90.0..90.0 && longitude in -180.0..180.0) {

@@ -7,6 +7,7 @@ import com.razor.drive.FakeLocationSource
 import com.razor.drive.FakeMapStyleAssetSource
 import com.razor.drive.FakeRoadAlertRepository
 import com.razor.drive.FakeSettingsRepository
+import com.razor.drive.FakeSpeedLimitRepository
 import com.razor.drive.data.location.LocationFix
 import com.razor.drive.model.AlertDistance
 import com.razor.drive.model.AlertFeed
@@ -46,6 +47,7 @@ class MapViewModelTest {
     private val locationSource = FakeLocationSource()
     private val alerts = FakeRoadAlertRepository()
     private val deFlock = FakeDeFlockCameraRepository()
+    private val speedLimit = FakeSpeedLimitRepository()
     private val voice = FakeAlertVoice()
     private var now = 1_700_000_000_000L
     private lateinit var viewModel: MapViewModel
@@ -59,6 +61,7 @@ class MapViewModelTest {
             locationSource = locationSource,
             alertRepository = alerts,
             deFlockRepository = deFlock,
+            speedLimitRepository = speedLimit,
             alertVoice = voice,
             nowMillis = { now },
         )
@@ -730,6 +733,57 @@ class MapViewModelTest {
         assertEquals(listOf(police), viewModel.uiState.value.alerts)
         assertEquals(listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
         viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun speedLimit_loadsAtFixAndUpdatesOnLaterFixes() = runTest(dispatcher) {
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        assertNull("no limit before the first fix or map center", viewModel.uiState.value.speedLimitMph)
+        val paris = GeoPoint(48.8584, 2.2945)
+        speedLimit.limitMph = 25
+
+        locationSource.emit(LocationFix(paris, accuracyMeters = 5f, speedMph = 30f, headingDegrees = null))
+        runCurrent()
+
+        assertEquals(25, viewModel.uiState.value.speedLimitMph)
+        assertEquals(paris, speedLimit.requests.last())
+        val moved = GeoPoint(48.8600, 2.3000)
+        speedLimit.limitMph = 35
+        locationSource.emit(LocationFix(moved, accuracyMeters = 5f, speedMph = 40f, headingDegrees = null))
+        runCurrent()
+        assertEquals(35, viewModel.uiState.value.speedLimitMph)
+        assertEquals(moved, speedLimit.requests.last())
+
+        speedLimit.limitMph = null
+        locationSource.emit(LocationFix(GeoPoint(48.8700, 2.3100), accuracyMeters = 5f, speedMph = 20f, headingDegrees = null))
+        runCurrent()
+        assertNull("an unknown road limit clears the sign badge", viewModel.uiState.value.speedLimitMph)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun speedLimit_usesMapCenterWithoutFixAndStopsAfterLeaving() = runTest(dispatcher) {
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        val center = GeoPoint(40.0, -74.0)
+        speedLimit.limitMph = 30
+
+        viewModel.onMapCenterChanged(center)
+        runCurrent()
+        assertEquals(30, viewModel.uiState.value.speedLimitMph)
+        assertEquals(center, speedLimit.requests.last())
+        val requestsBeforeStop = speedLimit.requests.size
+
+        viewModel.stopLocationUpdates()
+        now += 120_000
+        advanceTimeBy(120_000)
+        runCurrent()
+        viewModel.onMapCenterChanged(GeoPoint(41.0, -75.0))
+        runCurrent()
+        assertEquals("no speed limit lookups after leaving the map", requestsBeforeStop, speedLimit.requests.size)
     }
 
     @Test

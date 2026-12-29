@@ -16,14 +16,21 @@ import com.razor.drive.data.SettingsRepository
 import com.razor.drive.data.location.AndroidLocationSource
 import com.razor.drive.data.location.LocationSource
 import com.razor.drive.data.network.JsonHttpClient
+import com.razor.drive.data.places.DataStoreSavedPlacesRepository
 import com.razor.drive.data.places.GoogleWebSearchService
 import com.razor.drive.data.places.NominatimPlaceSearchService
 import com.razor.drive.data.places.PhotonPlaceSearchService
 import com.razor.drive.data.places.PlaceSearchRepository
+import com.razor.drive.data.places.SavedPlacesRepository
+import com.razor.drive.data.roads.OverpassSpeedLimitRepository
+import com.razor.drive.data.roads.OverpassSpeedLimitSource
+import com.razor.drive.data.roads.SpeedLimitRepository
 import com.razor.drive.data.routing.OsrmRoutingService
 import com.razor.drive.data.routing.RoutingService
 import com.razor.drive.data.voice.AlertVoice
 import com.razor.drive.data.voice.AndroidAlertVoice
+import com.razor.drive.data.voice.AndroidNavigationVoice
+import com.razor.drive.data.voice.NavigationVoice
 import org.maplibre.android.MapLibre
 
 /** App-wide dependencies, created once by [RazorDriveApplication]. */
@@ -54,7 +61,16 @@ class AppContainer(context: Context) {
         source = OverpassDeFlockCameraSource(httpClient),
     )
 
+    val speedLimitRepository: SpeedLimitRepository = OverpassSpeedLimitRepository(
+        source = OverpassSpeedLimitSource(httpClient),
+    )
+
+    val savedPlacesRepository: SavedPlacesRepository = DataStoreSavedPlacesRepository(appContext)
+
     val alertVoice: AlertVoice = AndroidAlertVoice(appContext)
+
+    // Created at app start, so the speech engine is ready before the first active route.
+    val navigationVoice: NavigationVoice = AndroidNavigationVoice(appContext)
 }
 
 class RazorDriveApplication : Application() {

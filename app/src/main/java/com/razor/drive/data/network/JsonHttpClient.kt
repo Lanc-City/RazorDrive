@@ -2,14 +2,20 @@ package com.razor.drive.data.network
 
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 
 /** Small HTTP helper shared by the place search and routing services. */
 class JsonHttpClient(
@@ -18,25 +24,43 @@ class JsonHttpClient(
 ) {
     /**
      * Performs a GET request for [url] with extra [headers] and returns the response body. When
-     * [timeoutMillis] is set, the whole call fails after that many milliseconds. Throws
-     * [IOException] on failure or timeout without writing request headers to the message.
+     * [timeoutMillis] is set, the whole call fails after that many milliseconds. The HTTP call is
+     * cancelled when the caller is cancelled. Throws [IOException] on failure or timeout without
+     * writing request headers to the message.
      */
     suspend fun get(
         url: HttpUrl,
         headers: Map<String, String> = emptyMap(),
         timeoutMillis: Long? = null,
-    ): String = withContext(ioDispatcher) {
+    ): String {
         val request = Request.Builder()
             .url(url)
             .apply { headers.forEach { (name, value) -> header(name, value) } }
             .build()
         val call = client.newCall(request)
         if (timeoutMillis != null) call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
-        call.execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} from ${url.host}")
-            }
-            response.body?.string() ?: throw IOException("Empty response from ${url.host}")
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val body = try {
+                        response.use { reply ->
+                            if (!reply.isSuccessful) {
+                                throw IOException("HTTP ${reply.code} from ${url.host}")
+                            }
+                            reply.body?.string() ?: throw IOException("Empty response from ${url.host}")
+                        }
+                    } catch (error: IOException) {
+                        if (continuation.isActive) continuation.resumeWithException(error)
+                        return
+                    }
+                    if (continuation.isActive) continuation.resume(body)
+                }
+            })
         }
     }
 

@@ -54,6 +54,8 @@ interface SettingsRepository {
     suspend fun setAlertVoiceEnabled(enabled: Boolean)
 
     suspend fun setAlertDistance(distance: AlertDistance)
+
+    suspend fun setSpeedLimitWarning(enabled: Boolean)
 }
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "razor_settings")
@@ -93,6 +95,7 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
                 alertDistance = preferences[Keys.ALERT_DISTANCE]
                     ?.let { name -> AlertDistance.entries.firstOrNull { it.name == name } }
                     ?: defaults.alertDistance,
+                speedLimitWarning = preferences[Keys.SPEED_LIMIT_WARNING] ?: defaults.speedLimitWarning,
             )
         }
 
@@ -164,6 +167,10 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
         dataStore.edit { it[Keys.ALERT_DISTANCE] = distance.name }
     }
 
+    override suspend fun setSpeedLimitWarning(enabled: Boolean) {
+        dataStore.edit { it[Keys.SPEED_LIMIT_WARNING] = enabled }
+    }
+
     private object Keys {
         val MAP_STYLE = stringPreferencesKey("map_style")
         val BUILDINGS_3D = booleanPreferencesKey("buildings_3d")
@@ -184,5 +191,6 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
         // Keys keep their earlier "camera" names, so stored choices survive the wider alert voice scope.
         val ALERT_VOICE_ENABLED = booleanPreferencesKey("camera_voice_enabled")
         val ALERT_DISTANCE = stringPreferencesKey("camera_alert_distance")
+        val SPEED_LIMIT_WARNING = booleanPreferencesKey("speed_limit_warning")
     }
 }
