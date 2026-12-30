@@ -4,6 +4,7 @@ import com.razor.drive.model.CameraMode
 import com.razor.drive.model.CameraPose
 import com.razor.drive.model.DriveState
 import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.MapViewMode
 import com.razor.drive.model.approach
 import com.razor.drive.model.isCloseTo
 import org.junit.Assert.assertEquals
@@ -477,6 +478,196 @@ class CameraControllerTest {
         )
         assertEquals(55.0, controller.desiredPose.tilt, 0.0)
         assertEquals(0.0, controller.desiredPose.bearing, 0.0)
+    }
+
+    @Test
+    fun stationaryAfterGesture_ignoresGlideSpeedJitterAndKeepsFreePose() {
+        val controller = newController()
+        controller.onDriveState(DriveState(fix = here, speedMph = 0.5f, headingDegrees = 0f))
+        val free = CameraPose(target = elsewhere, zoom = 12.0, tilt = 0.0, bearing = 0.0)
+        controller.onUserGesture(free)
+        controller.onUserCameraSettled(free)
+
+        // GPS jitter between fixes makes the smoothed puck glide fast while the device reports
+        // under 1 mph.
+        val deviceDrive = DriveState(fix = here, speedMph = 0.8f, headingDegrees = 0f)
+        val jitterFrame = GlideFrame(coordinate = moved, headingDegrees = 40f, speedMph = 38f)
+        val cameraDrive = cameraDriveState(deviceDrive, jitterFrame)
+
+        assertEquals("the camera keeps the raw device speed", 0.8f, cameraDrive.speedMph, 0f)
+        assertEquals("the camera still aims at the glided puck position", moved, cameraDrive.fix)
+        assertEquals(40f, cameraDrive.headingDegrees)
+
+        controller.onDriveState(cameraDrive)
+        assertFalse("glide pace at rest must not re-engage following", controller.isFollowing)
+        assertEquals("the camera stays where the user left it", free, controller.desiredPose)
+
+        // Further stationary updates, with or without a glide frame, keep the camera free.
+        listOf(0f, 1f, 0.4f).forEach { speed ->
+            val drive = DriveState(fix = here, speedMph = speed, headingDegrees = 0f)
+            controller.onDriveState(drive)
+            assertFalse("speed $speed keeps following off", controller.isFollowing)
+            assertEquals(free, controller.desiredPose)
+            assertEquals(drive, cameraDriveState(drive, null))
+        }
+    }
+
+    @Test
+    fun drivingAtDeviceSpeedAfterGesture_reengagesEvenWhenGlidePaceIsLow() {
+        val controller = newController()
+        controller.onDriveState(DriveState(fix = here, speedMph = 0f, headingDegrees = 0f))
+        val free = CameraPose(target = elsewhere, zoom = 12.0, tilt = 0.0, bearing = 0.0)
+        controller.onUserGesture(free)
+        controller.onUserCameraSettled(free)
+
+        val deviceDrive = DriveState(fix = here, speedMph = 14f, headingDegrees = 90f)
+        val slowFrame = GlideFrame(coordinate = moved, headingDegrees = 90f, speedMph = 2f)
+
+        controller.onDriveState(cameraDriveState(deviceDrive, slowFrame))
+
+        assertTrue("starting to drive at device speed re-engages following", controller.isFollowing)
+        assertEquals(moved, controller.desiredPose.target)
+        assertEquals(90.0, controller.desiredPose.bearing, 1e-9)
+    }
+
+    @Test
+    fun threeDMode_keepsTiltedPitchEvenWhenStoppedAndZoomedOut() {
+        val controller = CameraController(CameraTuning(autoTiltMinZoom = 19.0))
+        controller.setViewMode(MapViewMode.THREE_D)
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 30f))
+
+        assertEquals(55.0, controller.desiredPose.tilt, 0.0)
+        assertEquals(18.2, controller.desiredPose.zoom, 1e-9)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 70f, headingDegrees = 30f))
+        assertEquals("3D stays tilted even when the zoom is below the Auto threshold", 55.0, controller.desiredPose.tilt, 0.0)
+    }
+
+    @Test
+    fun twoDMode_keepsFlatPitchInFreeDriveAndActiveGuidance() {
+        val controller = newController()
+        controller.setViewMode(MapViewMode.TWO_D)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 35f, headingDegrees = 120f))
+        assertEquals(CameraMode.DRIVING, controller.mode)
+        assertEquals("free drive stays flat", 0.0, controller.desiredPose.tilt, 0.0)
+        assertEquals(120.0, controller.desiredPose.bearing, 1e-9)
+        assertEquals("speed-based zoom still works in 2D", 17.553846, controller.desiredPose.zoom, 1e-6)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 120f, isNavigating = true))
+        assertEquals("guidance stays flat", 0.0, controller.desiredPose.tilt, 0.0)
+        assertEquals(120.0, controller.desiredPose.bearing, 1e-9)
+        assertEquals(18.2, controller.desiredPose.zoom, 1e-9)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 65f, headingDegrees = 120f, isNavigating = true))
+        assertEquals(0.0, controller.desiredPose.tilt, 0.0)
+        assertEquals("guidance uses the highway zoom", 17.0, controller.desiredPose.zoom, 1e-9)
+    }
+
+    @Test
+    fun autoMode_tiltsWhileDrivingOrNavigatingAndFlattensAtRest() {
+        val controller = newController()
+        controller.setViewMode(MapViewMode.AUTO)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 45f))
+        assertEquals("stopped free drive is flat", 0.0, controller.desiredPose.tilt, 0.0)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 25f, headingDegrees = 45f))
+        assertEquals("driving at speed tilts to 3D", 55.0, controller.desiredPose.tilt, 0.0)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 45f))
+        assertEquals("stopping flattens the map again", 0.0, controller.desiredPose.tilt, 0.0)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 45f, isNavigating = true))
+        assertEquals("active guidance tilts even when stopped", 55.0, controller.desiredPose.tilt, 0.0)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 45f, isNavigating = false))
+        assertEquals("ending navigation while stopped flattens", 0.0, controller.desiredPose.tilt, 0.0)
+
+        val browsing = newController()
+        browsing.setViewMode(MapViewMode.AUTO)
+        assertEquals("browsing before a fix stays flat", 0.0, browsing.desiredPose.tilt, 0.0)
+    }
+
+    @Test
+    fun autoMode_flattensWhenTheFollowingZoomIsZoomedOut() {
+        val controller = CameraController(CameraTuning(autoTiltMinZoom = 18.0))
+        controller.setViewMode(MapViewMode.AUTO)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 25f, headingDegrees = 10f))
+        assertTrue("test setup must actually be zoomed out", controller.desiredPose.zoom < 18.0)
+        assertEquals("driving at a zoomed-out level stays flat", 0.0, controller.desiredPose.tilt, 0.0)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 10f, isNavigating = true))
+        assertTrue(controller.desiredPose.zoom >= 18.0)
+        assertEquals("at a close zoom active guidance tilts", 55.0, controller.desiredPose.tilt, 0.0)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 65f, headingDegrees = 10f, isNavigating = true))
+        assertTrue(controller.desiredPose.zoom < 18.0)
+        assertEquals("zooming out in active guidance flattens", 0.0, controller.desiredPose.tilt, 0.0)
+    }
+
+    @Test
+    fun autoMode_doesNotOverrideManualPanOrZoomLock() {
+        val controller = newController()
+        controller.setViewMode(MapViewMode.AUTO)
+        controller.onDriveState(DriveState(fix = moved, speedMph = 30f, headingDegrees = 180f))
+        assertEquals(55.0, controller.desiredPose.tilt, 0.0)
+
+        val free = CameraPose(target = here, zoom = 12.0, tilt = 0.0, bearing = 45.0)
+        controller.onUserGesture(free)
+        controller.onUserCameraSettled(free)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 35f, headingDegrees = 190f))
+        assertEquals("a manual pan or zoom stays free while driving", free, controller.desiredPose)
+        controller.onDriveState(DriveState(fix = moved, speedMph = 2f, headingDegrees = 190f))
+        assertEquals("Auto never flattens or tilts a locked free pose", free, controller.desiredPose)
+
+        controller.setViewMode(MapViewMode.TWO_D)
+        assertEquals("changing the view mode does not break the manual camera lock", free, controller.desiredPose)
+        controller.setViewMode(MapViewMode.THREE_D)
+        assertEquals(free, controller.desiredPose)
+
+        controller.recenter()
+        assertTrue(controller.isFollowing)
+        assertEquals("recenter applies the selected view mode", 55.0, controller.desiredPose.tilt, 0.0)
+    }
+
+    @Test
+    fun modeChange_appliesImmediatelyWithoutWaitingForANewFix() {
+        val controller = newController()
+        controller.setViewMode(MapViewMode.AUTO)
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 20f))
+        assertEquals(0.0, controller.desiredPose.tilt, 0.0)
+
+        controller.setViewMode(MapViewMode.THREE_D)
+        assertEquals("switching to 3D tilts at once", 55.0, controller.desiredPose.tilt, 0.0)
+
+        controller.setViewMode(MapViewMode.TWO_D)
+        assertEquals("switching to 2D flattens at once", 0.0, controller.desiredPose.tilt, 0.0)
+    }
+
+    @Test
+    fun autoZoom_isIndependentOfTheSelectedViewMode() {
+        val tuning = CameraTuning()
+        DriveState(fix = moved, speedMph = 65f, headingDegrees = 90f, isNavigating = true).let { fast ->
+            MapViewMode.entries.forEach { mode ->
+                val controller = newController()
+                controller.setViewMode(mode)
+                controller.setAutoZoom(true)
+                controller.onDriveState(fast)
+                assertEquals("$mode uses speed-based highway zoom", tuning.drivingZoomFor(65f), controller.desiredPose.zoom, 1e-9)
+
+                controller.setAutoZoom(false)
+                assertEquals("$mode keeps the fixed close zoom when Auto zoom is off", tuning.drivingZoomSlow, controller.desiredPose.zoom, 1e-9)
+                assertEquals("turning Auto zoom off does not change the view mode", mode, controller.viewMode)
+
+                controller.setAutoZoom(true)
+                controller.setViewMode(MapViewMode.TWO_D)
+                assertEquals("2D still uses speed-based zoom when Auto zoom is on", tuning.drivingZoomFor(65f), controller.desiredPose.zoom, 1e-9)
+                assertEquals(0.0, controller.desiredPose.tilt, 0.0)
+            }
+        }
     }
 
     @Test

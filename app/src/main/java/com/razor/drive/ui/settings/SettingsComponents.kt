@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.razor.drive.R
 import com.razor.drive.model.AlertDistance
 import com.razor.drive.model.MapStyle
+import com.razor.drive.model.MapViewMode
 import com.razor.drive.model.ThemeMode
 
 /** Shared layout of a Settings sub-screen: top bar with back button and a scrolling card list. */
@@ -153,6 +154,32 @@ internal fun ThemeModeSelector(
     modifier: Modifier = Modifier,
 ) {
     val options = ThemeMode.entries
+    SingleChoiceSegmentedButtonRow(modifier = modifier.fillMaxWidth()) {
+        options.forEachIndexed { index, mode ->
+            SegmentedButton(
+                selected = mode == selected,
+                onClick = { onSelect(mode) },
+                shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                icon = {},
+                label = {
+                    Text(
+                        text = stringResource(mode.labelRes),
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                    )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+internal fun MapViewModeSelector(
+    selected: MapViewMode,
+    onSelect: (MapViewMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val options = MapViewMode.entries
     SingleChoiceSegmentedButtonRow(modifier = modifier.fillMaxWidth()) {
         options.forEachIndexed { index, mode ->
             SegmentedButton(

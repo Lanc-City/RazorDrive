@@ -19,6 +19,7 @@ import com.razor.drive.model.DeFlockCamera
 import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.MapStyle
+import com.razor.drive.model.MapViewMode
 import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.PlaceShortcut
 import com.razor.drive.model.PlaceType
@@ -103,6 +104,14 @@ class FakeSettingsRepository(
 
     override suspend fun setMapStyle(style: MapStyle) {
         settings.value = settings.value.copy(mapStyle = style)
+    }
+
+    override suspend fun setMapViewMode(mode: MapViewMode) {
+        settings.value = settings.value.copy(mapViewMode = mode)
+    }
+
+    override suspend fun setAutoZoom(enabled: Boolean) {
+        settings.value = settings.value.copy(autoZoom = enabled)
     }
 
     override suspend fun setBuildings3D(enabled: Boolean) {
@@ -215,12 +224,19 @@ class FakeRoadAlertRepository : RoadAlertRepository {
 
     var feed: AlertFeed = AlertFeed.EMPTY
     val refreshes = mutableListOf<Refresh>()
+    val thumbsUpRequests = mutableListOf<String>()
+    var thumbsUpResult: Boolean = true
     var clearCount: Int = 0
         private set
 
     override suspend fun refresh(center: GeoPoint, includeAlerts: Boolean, includeTraffic: Boolean): AlertFeed {
         refreshes += Refresh(center, includeAlerts, includeTraffic)
         return feed
+    }
+
+    override suspend fun thumbsUp(alertId: String): Boolean {
+        thumbsUpRequests += alertId
+        return thumbsUpResult
     }
 
     override fun clear() {

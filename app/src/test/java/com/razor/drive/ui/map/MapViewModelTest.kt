@@ -320,6 +320,53 @@ class MapViewModelTest {
     }
 
     @Test
+    fun trafficJamsToggle_restoresCachedLinesAtOnceAndWakesTrafficRefresh() = runTest(dispatcher) {
+        alerts.feed = AlertFeed(
+            alerts = listOf(testAlert("police-1", RoadAlertCategory.POLICE)),
+            jams = listOf(testJam("jam-1")),
+        )
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.onMapCenterChanged(GeoPoint(48.8584, 2.2945))
+        runCurrent()
+        assertEquals(1, alerts.refreshes.size)
+        assertEquals(listOf("jam-1"), viewModel.uiState.value.trafficJams.map { it.id })
+
+        settings.settings.value = settings.settings.value.copy(alertTrafficJams = false)
+        runCurrent()
+        assertTrue(
+            "turning traffic jams off must clear the lines at once",
+            viewModel.uiState.value.trafficJams.isEmpty(),
+        )
+
+        // The next poll runs without traffic, and a feed with no jam lines keeps the cached ones.
+        alerts.feed = AlertFeed(alerts = listOf(testAlert("police-1", RoadAlertCategory.POLICE)), jams = emptyList())
+        now += 16_000
+        viewModel.onMapCenterChanged(GeoPoint(48.90, 2.35))
+        runCurrent()
+        assertEquals(2, alerts.refreshes.size)
+        assertFalse("a poll while traffic jams are off must not ask for traffic", alerts.refreshes.last().includeTraffic)
+        assertTrue(viewModel.uiState.value.trafficJams.isEmpty())
+
+        settings.settings.value = settings.settings.value.copy(alertTrafficJams = true)
+        runCurrent()
+        assertEquals(
+            "turning traffic jams back on must show the cached lines without a new fetch",
+            listOf("jam-1"),
+            viewModel.uiState.value.trafficJams.map { it.id },
+        )
+
+        // The switch wakes the poll loop, which asks for traffic again on the next fetch.
+        now += 16_000
+        viewModel.onMapCenterChanged(GeoPoint(48.95, 2.40))
+        runCurrent()
+        assertEquals(3, alerts.refreshes.size)
+        assertTrue("a poll while traffic jams are on must ask for traffic", alerts.refreshes.last().includeTraffic)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
     fun trafficJamOnlySwitch_fetchesOnlyTheTrafficFeed() = runTest(dispatcher) {
         settings.settings.value = settings.settings.value.copy(
             alertPolice = false,
@@ -385,8 +432,11 @@ class MapViewModelTest {
             category = RoadAlertCategory.POLICE,
             location = GeoPoint(48.8580, 2.2940),
             roadName = "Avenue Anatole France",
+            context = "Near Champ de Mars",
             description = "Speed trap",
+            reporter = "wazer_1",
             reportedAtMillis = now - 600_000L,
+            thumbsUpCount = 14,
         )
         val crash = testAlert("crash-1", RoadAlertCategory.CRASH)
         val jam = TrafficJam(
@@ -412,8 +462,11 @@ class MapViewModelTest {
         assertEquals(RoadAlertCategory.POLICE, details.category)
         assertEquals(police.location, details.location)
         assertEquals("Avenue Anatole France", details.roadName)
+        assertEquals("Near Champ de Mars", details.context)
         assertEquals("Speed trap", details.description)
+        assertEquals("wazer_1", details.reporter)
         assertEquals(now - 600_000L, details.reportedAtMillis)
+        assertEquals(14, details.thumbsUpCount)
         val miles = details.distanceMilesFrom(paris)
         assertTrue("distance must be in miles from the user location, was $miles", miles in 0.01..0.1)
 
@@ -424,6 +477,7 @@ class MapViewModelTest {
             "crash-1",
             viewModel.uiState.value.selectedAlert?.id,
         )
+        assertEquals(0, viewModel.uiState.value.selectedAlert?.thumbsUpCount)
 
         viewModel.onAlertTapped(AlertTap("jam-1", RoadAlertCategory.TRAFFIC_JAM))
         runCurrent()
@@ -444,6 +498,127 @@ class MapViewModelTest {
         runCurrent()
         assertNull(viewModel.uiState.value.selectedAlert)
         assertEquals("selecting reports must not trigger new fetches", 1, alerts.refreshes.size)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun alertThumbsUp_sendsConfirmationAndCountsOnlyAfterWazeAccepts() = runTest(dispatcher) {
+        val paris = GeoPoint(48.8584, 2.2945)
+        val police = RoadAlert(
+            id = "police-1",
+            category = RoadAlertCategory.POLICE,
+            location = GeoPoint(48.8580, 2.2940),
+            thumbsUpCount = 14,
+        )
+        alerts.feed = AlertFeed(alerts = listOf(police), jams = emptyList())
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        locationSource.emit(LocationFix(paris, accuracyMeters = 5f, speedMph = 0f, headingDegrees = null))
+        runCurrent()
+        advanceTimeBy(15_000)
+        runCurrent()
+
+        viewModel.onAlertTapped(AlertTap("police-1", RoadAlertCategory.POLICE))
+        runCurrent()
+        assertEquals(14, viewModel.uiState.value.selectedAlert?.thumbsUpCount)
+        assertTrue(viewModel.uiState.value.confirmedAlertIds.isEmpty())
+
+        viewModel.onAlertThumbsUp("police-1")
+        viewModel.onAlertThumbsUp("police-1")
+        runCurrent()
+        assertEquals("the alert id is sent once", listOf("police-1"), alerts.thumbsUpRequests)
+        assertEquals("the count goes up only after Waze accepts", 15, viewModel.uiState.value.selectedAlert?.thumbsUpCount)
+        assertEquals(setOf("police-1"), viewModel.uiState.value.confirmedAlertIds)
+        assertTrue(viewModel.uiState.value.thumbsUpPendingIds.isEmpty())
+
+        viewModel.onAlertThumbsUp("police-1")
+        runCurrent()
+        assertEquals("an accepted alert is never sent again", 1, alerts.thumbsUpRequests.size)
+        assertEquals(15, viewModel.uiState.value.selectedAlert?.thumbsUpCount)
+
+        // The next poll includes the vote Waze counted, so the local bump must not add twice.
+        alerts.feed = AlertFeed(alerts = listOf(police.copy(thumbsUpCount = 15)), jams = emptyList())
+        now += 60_000
+        advanceTimeBy(15_000)
+        runCurrent()
+        assertEquals(2, alerts.refreshes.size)
+        assertEquals("the server count is not doubled", 15, viewModel.uiState.value.selectedAlert?.thumbsUpCount)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun alertThumbsUp_failureKeepsCountAndAllowsRetry() = runTest(dispatcher) {
+        val paris = GeoPoint(48.8584, 2.2945)
+        val police = RoadAlert(
+            id = "police-1",
+            category = RoadAlertCategory.POLICE,
+            location = GeoPoint(48.8580, 2.2940),
+            thumbsUpCount = 14,
+        )
+        alerts.feed = AlertFeed(alerts = listOf(police), jams = emptyList())
+        alerts.thumbsUpResult = false
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        locationSource.emit(LocationFix(paris, accuracyMeters = 5f, speedMph = 0f, headingDegrees = null))
+        runCurrent()
+        advanceTimeBy(15_000)
+        runCurrent()
+
+        viewModel.onAlertTapped(AlertTap("police-1", RoadAlertCategory.POLICE))
+        runCurrent()
+        viewModel.onAlertThumbsUp("police-1")
+        runCurrent()
+        assertEquals("a rejected send leaves the count unchanged", 14, viewModel.uiState.value.selectedAlert?.thumbsUpCount)
+        assertTrue(viewModel.uiState.value.confirmedAlertIds.isEmpty())
+        assertTrue(viewModel.uiState.value.thumbsUpPendingIds.isEmpty())
+        assertEquals(listOf("police-1"), alerts.thumbsUpRequests)
+
+        alerts.thumbsUpResult = true
+        viewModel.onAlertThumbsUp("police-1")
+        runCurrent()
+        assertEquals("a retry after a failure can still succeed", 15, viewModel.uiState.value.selectedAlert?.thumbsUpCount)
+        assertEquals(setOf("police-1"), viewModel.uiState.value.confirmedAlertIds)
+        assertEquals(listOf("police-1", "police-1"), alerts.thumbsUpRequests)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun drivingAlert_showsCompactPassivePopupAndTapInspectionReplacesIt() = runTest(dispatcher) {
+        val paris = GeoPoint(48.8584, 2.2945)
+        val police = testAlert(
+            "police-1",
+            RoadAlertCategory.POLICE,
+            GeoPoint(paris.latitude + 0.003, paris.longitude),
+        )
+        alerts.feed = AlertFeed(alerts = listOf(police), jams = emptyList())
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        locationSource.emit(LocationFix(paris, 5f, 25f, 90f))
+        runCurrent()
+        advanceTimeBy(15_000)
+        runCurrent()
+
+        assertEquals("a driving approach opens the compact passive card", "police-1", viewModel.uiState.value.passiveAlert?.id)
+        assertNull("a passive pop-up does not open the tapped card", viewModel.uiState.value.selectedAlert)
+
+        viewModel.onPassiveAlertDismissed()
+        runCurrent()
+        assertNull(viewModel.uiState.value.passiveAlert)
+
+        // Leaving and approaching again re-arms the pop-up, and a tap clears it.
+        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.05, paris.longitude), 5f, 25f, 90f))
+        runCurrent()
+        locationSource.emit(LocationFix(paris, 5f, 25f, 90f))
+        runCurrent()
+        assertEquals("police-1", viewModel.uiState.value.passiveAlert?.id)
+
+        viewModel.onAlertTapped(AlertTap("police-1", RoadAlertCategory.POLICE))
+        runCurrent()
+        assertNull("tapping a report closes the passive pop-up", viewModel.uiState.value.passiveAlert)
+        assertEquals("police-1", viewModel.uiState.value.selectedAlert?.id)
         viewModel.stopLocationUpdates()
     }
 
@@ -653,6 +828,7 @@ class MapViewModelTest {
         runCurrent()
         assertEquals(listOf("police-1"), viewModel.uiState.value.alerts.map { it.id })
         assertEquals("only the enabled category warns", listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
+        assertNull("a stationary driver gets no passive pop-up", viewModel.uiState.value.passiveAlert)
 
         // More location updates near the same alert do not repeat the warning.
         locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.001, paris.longitude), 5f, 0f, null))

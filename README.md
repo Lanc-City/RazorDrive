@@ -2,7 +2,7 @@
 
 RazorDrive is a clean-room Android navigation app with no account, no login, and no API keys. It pairs a MapLibre map with key-free place search, OSRM driving routes, turn-by-turn guidance, live Waze road reports, DeFlock camera warnings, and a Waze-style driving view.
 
-**Status:** v0.2.0, early development. The phone app works. Android Auto is only a placeholder.
+**Status:** v0.3.0, early development. The phone app works. Android Auto is only a placeholder.
 
 ## Features
 
@@ -10,9 +10,14 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 - Full-screen [MapLibre](https://maplibre.org/) map with live GPS position, speed, and heading.
 - Four bundled map styles: **Day**, **Dusk**, **Google**, and **Night**.
 - Optional 3D buildings.
-- Waze-style 3D driving view: 55° tilt, heading-up, close city zoom (18.2), and a capped highway zoom (17.0 at 65 mph and above).
+- Waze-style driving view: a 55° forward tilt, heading-up, close city zoom (18.2), and a capped highway zoom (17.0 at 65 mph and above).
+- **Map view** selector in Map settings with three modes:
+  - **3D:** tilted view whenever the camera follows the driver, in free driving and navigation, even when stopped.
+  - **Auto:** tilted view while driving or navigating. It lies flat when stopped, while browsing, or when zoomed out.
+  - **2D:** flat overhead view (0° pitch) in free driving and navigation.
+- **Auto zoom** switch: speed-based zoom can be on or off in every map view mode. When off, the map keeps the close city zoom.
 - The puck sits low and slightly left, clear of the trip bar and the speed cluster.
-- Free driving works in the same 3D view as navigation. A pan, drag, or zoom stops camera following; the **Recenter** button brings it back.
+- Free driving and navigation use the selected map view. A pan, drag, or zoom stops camera following without changing the view mode; the **Recenter** button brings it back.
 
 ### Search and saved places
 - Key-free place search. **Google** web search runs first, with **Photon** and **Nominatim** fallbacks.
@@ -48,7 +53,8 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
   - Roadworks
   - Road closures
   - Traffic jam lines
-- Report detail cards show the road or area, distance, age, and note.
+- Report detail cards show the road or area, distance, age, note, and a thumbs-up count.
+- Anonymous **Thumbs up** button on Waze alert cards. The confirmation goes one way to Waze, and the count rises only after Waze accepts it. A failed send leaves the count unchanged. Each alert can be confirmed once.
 - Reports stay in memory for 45 minutes. The anonymous Waze session, cookies, and cached data are cleared when alerts are turned off or **Use without Google** is on.
 - Optional voice warnings or a chime near enabled Waze alerts and cameras, at 0.25 mi, 0.4 mi, or 0.5 mi. Traffic jam lines are never announced.
 
@@ -65,7 +71,7 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 ### Settings, onboarding, and privacy
 - First-launch Welcome screen explains the features and privacy choices, and asks for location and notification permission with separate optional buttons.
 - **Appearance:** system, light, or dark theme, plus dynamic color on Android 12 and later.
-- **Map:** map style, 3D buildings, speed limit warning.
+- **Map:** map style, map view (3D, Auto, 2D), Auto zoom, 3D buildings, speed limit warning.
 - **Waze Alerts:** master switch plus one switch per report category.
 - **DeFlock Cameras:** camera switch, voice/chime switch, alert distance.
 - **Search & Privacy:** **Use without Google** and search fallback switches with a live summary of the active search mode.
@@ -148,7 +154,7 @@ app/src/test/                     JVM unit tests for models, data, and view mode
 Key implementation notes:
 - **Pure Kotlin logic** for route snapping, route progress, off-route detection, speed limits, saved places, and alert retention is unit tested without Android dependencies.
 - **Off-route geometry** lives in `model/RouteProgress.kt` and `model/OffRouteDetector.kt`.
-- **Camera behavior** lives in `ui/map/CameraController.kt`. The driving view uses a 55° tilt, zoom 18.2 to 17.0, and a 72% / 46% screen anchor.
+- **Camera behavior** lives in `ui/map/CameraController.kt`. The driving view uses a 55° tilt, zoom 18.2 to 17.0, and a 72% / 46% screen anchor. The Map view mode sets the pitch, and Auto zoom sets the speed-based zoom. A manual pan, drag, or zoom keeps the camera lock until **Recenter**.
 - **Map and puck rendering** live in `ui/map/MapCanvas.kt`, `ui/map/MapController.kt`, and `ui/map/NavGlide.kt`.
 - **Search, route preview, navigation, and rerouting** are owned by `ui/search/SearchViewModel.kt`.
 - **Network clients** use OkHttp and the platform `org.json` parser, with a shared `User-Agent`.

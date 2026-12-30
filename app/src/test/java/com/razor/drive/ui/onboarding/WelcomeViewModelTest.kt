@@ -90,6 +90,10 @@ class WelcomeViewModelTest {
 
         override suspend fun setMapStyle(style: MapStyle) = throw IOException("disk full")
 
+        override suspend fun setMapViewMode(mode: com.razor.drive.model.MapViewMode) = throw IOException("disk full")
+
+        override suspend fun setAutoZoom(enabled: Boolean) = throw IOException("disk full")
+
         override suspend fun setBuildings3D(enabled: Boolean) = throw IOException("disk full")
 
         override suspend fun setThemeMode(mode: ThemeMode) = throw IOException("disk full")

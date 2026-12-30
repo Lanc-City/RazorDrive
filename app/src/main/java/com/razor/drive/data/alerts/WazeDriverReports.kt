@@ -1,6 +1,7 @@
 package com.razor.drive.data.alerts
 
 import com.razor.drive.model.AlertBounds
+import com.razor.drive.model.AlertFeed
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
 import java.util.Locale
@@ -24,10 +25,25 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-/** Source of live driver reports: police, crashes, hazards, roadworks, and closures. */
+/** Source of live Waze app-server data: driver reports and traffic jam lines. */
 interface DriverReportSource {
     /** Returns the reports inside [bounds], or null when the service cannot be reached. */
     suspend fun fetchReports(bounds: AlertBounds): List<RoadAlert>?
+
+    /**
+     * Returns driver reports and live traffic jam lines inside [bounds], or null when the service
+     * cannot be reached. Sources that only provide reports keep the default result.
+     */
+    suspend fun fetchAlertsAndTraffic(bounds: AlertBounds): AlertFeed? {
+        val reports = fetchReports(bounds) ?: return null
+        return AlertFeed(alerts = reports)
+    }
+
+    /**
+     * Sends an anonymous thumbs-up for [alertId] to Waze through the app-server session. Returns
+     * true only when Waze accepts the command. Reports without a Waze app-server id return false.
+     */
+    suspend fun thumbsUp(alertId: String): Boolean = false
 
     /** Drops the anonymous session, cookies, and cached reports. */
     fun clear()
@@ -37,9 +53,9 @@ interface DriverReportSource {
  * Client for Waze's anonymous app-server report protocol.
  *
  * It registers one anonymous in-memory account, logs in, sends a `MapDisplayed` command for the
- * requested window, and keeps every report Waze sends back during the session. The session is
- * refreshed when it has been idle, a refused session logs in again (at most
- * [MAX_REGISTRATIONS_PER_DAY] new accounts a day), and failures back off exponentially.
+ * requested window, and keeps every report and traffic jam line Waze sends back during the
+ * session. The session is refreshed when it has been idle, a refused session logs in again (at
+ * most [MAX_REGISTRATIONS_PER_DAY] new accounts a day), and failures back off exponentially.
  * Nothing is written to disk, and [clear] drops the account, cookies, and cached reports.
  */
 class WazeDriverReports(
@@ -50,6 +66,8 @@ class WazeDriverReports(
     private val mutex = Mutex()
     private val cookieJar = MemoryCookieJar()
     private val reportCache = ConcurrentHashMap<String, RoadAlert>()
+    private val alertNumericIds = ConcurrentHashMap<String, Long>()
+    private val trafficStore = RtTrafficStore()
     private val http: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -77,6 +95,7 @@ class WazeDriverReports(
 
     private var sequence: Int = 1
     private var lastServerContactMillis: Long = 0L
+    private var lastCenter: GeoPoint? = null
     private var handshakeSessionId: Long = -1L
     private var region: String = ""
     private var backoffUntilMillis: Long = 0L
@@ -90,6 +109,7 @@ class WazeDriverReports(
         session = null
         sequence = 1
         lastServerContactMillis = 0L
+        lastCenter = null
         handshakeSessionId = -1L
         region = ""
         backoffUntilMillis = 0L
@@ -97,10 +117,15 @@ class WazeDriverReports(
         registrationDayStartSeconds = 0.0
         registrationsToday = 0
         reportCache.clear()
+        alertNumericIds.clear()
+        trafficStore.clear()
         cookieJar.clear()
     }
 
-    override suspend fun fetchReports(bounds: AlertBounds): List<RoadAlert>? {
+    override suspend fun fetchReports(bounds: AlertBounds): List<RoadAlert>? =
+        fetchAlertsAndTraffic(bounds)?.alerts
+
+    override suspend fun fetchAlertsAndTraffic(bounds: AlertBounds): AlertFeed? {
         if (!bounds.isValid) return null
         return mutex.withLock {
             if (clock() < backoffUntilMillis) return@withLock null
@@ -128,22 +153,55 @@ class WazeDriverReports(
                 return@withLock null
             }
             failures = 0
-            reportCache.values.filter { bounds.contains(it.location) }
+            AlertFeed(
+                alerts = reportCache.values.filter { bounds.contains(it.location) },
+                jams = trafficStore.jamsIn(bounds),
+            )
+        }
+    }
+
+    override suspend fun thumbsUp(alertId: String): Boolean {
+        val numericId = alertNumericIds[alertId] ?: return false
+        return mutex.withLock {
+            val startGeneration = generation
+            val accepted = try {
+                try {
+                    command(WazeRtMessages.thumbsUpLine(numericId))
+                } catch (_: SessionExpiredException) {
+                    // The anonymous session expired: log in again and retry once.
+                    session = null
+                    val center = lastCenter ?: throw SessionExpiredException("no center")
+                    if (account == null) throw SessionExpiredException("no account")
+                    login(center)
+                    command(WazeRtMessages.thumbsUpLine(numericId))
+                }
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            }
+            if (startGeneration != generation) false else accepted
         }
     }
 
     private suspend fun refresh(center: GeoPoint, bounds: AlertBounds) {
+        lastCenter = center
         val nextRegion = rtRegionFor(center)
         if (nextRegion != region) {
             region = nextRegion
             session = null
             reportCache.clear()
+            alertNumericIds.clear()
+            trafficStore.clear()
         }
         if (account == null) register(center)
         if (session == null || clock() - lastServerContactMillis > SESSION_REFRESH_MILLIS) login(center)
         val active = session ?: throw SessionExpiredException("no session after login")
         if (active.id != handshakeSessionId) {
             reportCache.clear()
+            alertNumericIds.clear()
+            trafficStore.clear()
             val nearby = AlertBounds.around(center, HANDSHAKE_RADIUS_METERS)
             merge(
                 command(
@@ -243,8 +301,15 @@ class WazeDriverReports(
         }
 
     private fun merge(batch: RtBatch) {
-        batch.removedAlertIds.forEach { reportCache.remove(it) }
-        batch.alerts.forEach { reportCache[it.id] = it }
+        batch.removedAlertIds.forEach { alertId ->
+            reportCache.remove(alertId)
+            alertNumericIds.remove(alertId)
+        }
+        batch.alerts.forEach { alert ->
+            reportCache[alert.id] = alert
+            batch.alertNumericIds[alert.id]?.let { numericId -> alertNumericIds[alert.id] = numericId }
+        }
+        trafficStore.merge(batch)
     }
 
     private fun checkErrors(batch: RtBatch) {
@@ -278,7 +343,7 @@ class WazeDriverReports(
         registrationsToday += 1
     }
 
-    private fun onFailure(): List<RoadAlert>? {
+    private fun onFailure(): AlertFeed? {
         failures += 1
         val backoffSeconds = min(30.0 * 2.0.pow(failures - 1), MAX_BACKOFF_SECONDS)
         backoffUntilMillis = clock() + (backoffSeconds * 1000.0).toLong()

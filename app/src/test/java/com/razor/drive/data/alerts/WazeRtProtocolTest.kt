@@ -69,32 +69,43 @@ class WazeRtProtocolTest {
                 latitude = 37.7749,
                 description = "Speed trap",
                 street = "Market Street",
+                city = "San Francisco",
+                reporter = "wazer_1",
                 publishedSeconds = 1_700_000_000,
+                thumbsUpCount = 14,
             ),
         )
 
-        val alert = WazeRtParser.parse(data).alerts.single()
+        val batch = WazeRtParser.parse(data)
+        val alert = batch.alerts.single()
 
         assertEquals("uuid-1", alert.id)
+        assertEquals("the numeric Waze id is kept for thumbs-up", mapOf("uuid-1" to 77L), batch.alertNumericIds)
         assertEquals(RoadAlertCategory.POLICE, alert.category)
         assertEquals(37.7749, alert.location.latitude, 1e-6)
         assertEquals(-122.4194, alert.location.longitude, 1e-6)
         assertEquals("Speed trap", alert.description)
         assertEquals("Market Street", alert.roadName)
+        assertEquals("San Francisco", alert.context)
+        assertEquals("wazer_1", alert.reporter)
         assertEquals(1_700_000_000_000L, alert.reportedAtMillis)
+        assertEquals(14, alert.thumbsUpCount)
     }
 
     @Test
     fun parse_missingUuidAndTime_fallBackToNumericIdAndNullTime() {
         val data = batch(alertElement(numericId = 77, typeId = 6, subtypeId = 623, longitude = -122.4, latitude = 37.77))
 
-        val alert = WazeRtParser.parse(data).alerts.single()
+        val batch = WazeRtParser.parse(data)
+        val alert = batch.alerts.single()
 
         assertEquals("rt77", alert.id)
+        assertEquals(mapOf("rt77" to 77L), batch.alertNumericIds)
         assertEquals(RoadAlertCategory.ROADWORKS, alert.category)
         assertNull(alert.roadName)
         assertNull(alert.description)
         assertNull(alert.reportedAtMillis)
+        assertEquals("a missing thumbs-up field defaults to zero", 0, alert.thumbsUpCount)
     }
 
     @Test
@@ -108,6 +119,68 @@ class WazeRtProtocolTest {
         assertTrue(WazeRtParser.parse(data).alerts.isEmpty())
         assertTrue(WazeRtParser.parse(byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())).alerts.isEmpty())
         assertTrue(WazeRtParser.parse(ByteArray(0)).alerts.isEmpty())
+    }
+
+    @Test
+    fun parse_readsRoadInfoTrafficGeometryAndRemovals() {
+        val data = batch(
+            command("AddRoadInfo,1684431338,59,3,0,1st Ave,Manhattan,,E 79th St,F,F,0,0,13,0,-1,T,-1,-1,-1,-1,F,0,64,971,,-1,1"),
+            command("RoadInfoGeom,1684431338,4,-73960150,40762115,5576,7640"),
+            command("AddRoadInfo,200,55,2,0,Odd Coords,Queens,,Main St,F,F"),
+            command("RoadInfoGeom,200,3,-73960150,40762115,5576,7640"),
+            command("AddRoadInfo,300,55,7,0,Bad Type,Queens,,Main St,F,F"),
+            command("AddRoadInfo,400,55,2,0,Out Of Range,Queens,,Main St,F,F"),
+            command("RoadInfoGeom,400,4,200000000,40762115,5576,7640"),
+            command("RmRoadInfo,200"),
+            command("RoadInfoSegments,1684431338,190867076,1798476911,1,93"),
+        )
+
+        val batch = WazeRtParser.parse(data)
+
+        assertEquals(
+            listOf(
+                RtTrafficInfo("1684431338", 3, 5.9, "1st Ave"),
+                RtTrafficInfo("200", 2, 5.5, "Odd Coords"),
+                RtTrafficInfo("400", 2, 5.5, "Out Of Range"),
+            ),
+            batch.trafficInfos,
+        )
+        val geometry = batch.trafficGeometries.single()
+        assertEquals("1684431338", geometry.id)
+        assertEquals(2, geometry.points.size)
+        assertEquals(40.762115, geometry.points[0].latitude, 1e-9)
+        assertEquals(-73.960150, geometry.points[0].longitude, 1e-9)
+        assertEquals(40.769755, geometry.points[1].latitude, 1e-9)
+        assertEquals(-73.954574, geometry.points[1].longitude, 1e-9)
+        assertEquals(listOf("200"), batch.removedTrafficIds)
+        assertTrue(batch.alerts.isEmpty())
+    }
+
+    @Test
+    fun trafficStore_buildsJamLinesFromInfoAndGeometryAndHonorsRemovals() {
+        val store = RtTrafficStore()
+        val bounds = AlertBounds(north = 40.80, south = 40.70, west = -74.05, east = -73.90)
+
+        // Geometry can arrive before its road info; it is not a jam line until the level is known.
+        store.merge(WazeRtParser.parse(batch(command("RoadInfoGeom,101,4,-73960150,40762115,5576,7640"))))
+        assertTrue(store.jamsIn(bounds).isEmpty())
+
+        store.merge(WazeRtParser.parse(batch(command("AddRoadInfo,101,59,3,0,1st Ave,Manhattan,,E 79th St,F,F"))))
+        val jam = store.jamsIn(bounds).single()
+        assertEquals("rtjam-101", jam.id)
+        assertEquals(3, jam.level)
+        assertEquals("1st Ave", jam.street)
+        assertEquals(2, jam.points.size)
+        assertEquals(40.762115, jam.points[0].latitude, 1e-6)
+        assertEquals(-73.960150, jam.points[0].longitude, 1e-6)
+        assertEquals(40.769755, jam.points[1].latitude, 1e-6)
+        assertEquals(-73.954574, jam.points[1].longitude, 1e-6)
+
+        val farAway = AlertBounds(north = 41.0, south = 40.9, west = -74.05, east = -73.90)
+        assertTrue("jams outside the window are left out", store.jamsIn(farAway).isEmpty())
+
+        store.merge(WazeRtParser.parse(batch(command("RmRoadInfo,101"))))
+        assertTrue(store.jamsIn(bounds).isEmpty())
     }
 
     @Test
@@ -137,6 +210,7 @@ class WazeRtProtocolTest {
     @Test
     fun messages_encodeLocationAndMapDisplayedCommands() {
         assertEquals("Location,-122.4194,37.7749", WazeRtMessages.locationLine(GeoPoint(37.7749, -122.4194)))
+        assertEquals("ThumbsUp,1745", WazeRtMessages.thumbsUpLine(1745L))
 
         val bounds = AlertBounds(north = 37.8, south = 37.7, west = -122.5, east = -122.4)
 
@@ -150,6 +224,9 @@ class WazeRtProtocolTest {
     private fun batch(vararg elements: ByteArray): ByteArray =
         ProtoWriter().apply { elements.forEach { writeBytes(1001, it) } }.bytes
 
+    private fun command(text: String): ByteArray =
+        ProtoWriter().apply { writeString(2001, text) }.bytes
+
     private fun alertElement(
         numericId: Long = 0,
         uuid: String? = null,
@@ -159,7 +236,10 @@ class WazeRtProtocolTest {
         latitude: Double,
         description: String? = null,
         street: String? = null,
+        city: String? = null,
+        reporter: String? = null,
         publishedSeconds: Long? = null,
+        thumbsUpCount: Int? = null,
     ): ByteArray {
         val position = ProtoWriter().apply {
             writeVarint(101, (longitude * 1_000_000.0).roundToLong())
@@ -173,9 +253,14 @@ class WazeRtProtocolTest {
         val report = ProtoWriter().apply {
             if (description != null) writeString(3, description)
             if (publishedSeconds != null) writeVarint(4, publishedSeconds)
-            if (street != null) {
-                writeBytes(8, ProtoWriter().apply { writeString(2, street) }.bytes)
+            if (reporter != null) writeString(5, reporter)
+            if (street != null || city != null) {
+                writeBytes(8, ProtoWriter().apply {
+                    if (street != null) writeString(2, street)
+                    if (city != null) writeString(3, city)
+                }.bytes)
             }
+            if (thumbsUpCount != null) writeVarint(9, thumbsUpCount.toLong())
         }
         val alert = ProtoWriter().apply {
             writeVarint(1, numericId)

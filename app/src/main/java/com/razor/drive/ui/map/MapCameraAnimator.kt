@@ -48,6 +48,9 @@ class MapCameraAnimator(
     /** Call after a recenter request. */
     fun onRecenterRequested() = retarget()
 
+    /** Call after the map view mode or Auto zoom setting changes. */
+    fun onCameraSettingsChanged() = retarget()
+
     /**
      * Call after [CameraController.showOverview] set a new overview pose. The camera animates to the
      * overview even though following is paused for it.

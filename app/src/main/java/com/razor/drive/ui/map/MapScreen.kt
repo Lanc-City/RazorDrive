@@ -8,7 +8,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -42,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +58,7 @@ import com.razor.drive.R
 import com.razor.drive.model.ManeuverIcon
 import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.PlaceShortcut
+import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.ui.navigation.NavigationInstructionBanner
 import com.razor.drive.ui.navigation.NavigationTripBar
 import com.razor.drive.ui.search.ROUTE_PREVIEW_SHEET_COMPACT_HEIGHT
@@ -84,9 +85,11 @@ private val SHEET_PEEK_CONTENT_HEIGHT = 162.dp
  *
  * Free driving:
  * - Settings sits at the top-right, clear of the GPS puck at the lower-left driving anchor. The
- *   floating Recenter button sits just left of Settings and is visible only while the camera is
- *   not following the puck. A pan, drag, or zoom gesture on the map breaks following and fades the
- *   button in; tapping it eases the camera back to the puck and fades the button out again.
+ *   floating Recenter button sits at the bottom-left, just above the resting sheet and across from
+ *   the speed HUD, so it stays usable while a tapped alert card is open near the top. It shows only
+ *   while the camera is not following the puck. A pan, drag, or zoom gesture on the map breaks
+ *   following and fades the button in; tapping it eases the camera back to the puck and fades the
+ *   button out again.
  * - The circular MPH readout and the US speed limit sign sit at the bottom-right, anchored just
  *   above the resting dark bottom sheet and clear of the Recenter button. They fade out while the
  *   search bar is focused and the keyboard is open.
@@ -106,8 +109,11 @@ private val SHEET_PEEK_CONTENT_HEIGHT = 162.dp
  *   routes thin and quiet, each with a time and distance bubble; tapping another route line or
  *   bubble selects it. The camera fits all routes flat and north-up in the free space above the
  *   sheet, while the speed cluster moves up just above the preview sheet.
- * - Alert and camera pop-up cards stack above the speed cluster and step aside while the sheet
- *   is open, so they never collide with search results.
+ * - A tapped alert opens a full details card near the top below the status bar, with a soft
+ *   spotlight on the map centered on the pin so the card and pin work together while the bottom
+ *   controls stay clear. A passive alert that pops while driving stays compact at the bottom above
+ *   the search bar. The camera card and compact alert stack above the speed cluster and step
+ *   aside while the sheet is open, so they never collide with search results.
  *
  * During navigation the search sheet gives way to the top turn-by-turn banner and a compact bottom
  * trip bar, with the speed cluster on the right above the trip bar and the Recenter button on the
@@ -161,7 +167,7 @@ fun MapScreen(
         onStopOrDispose { viewModel.stopLocationUpdates() }
     }
 
-    // Keep the camera in the 3D driving view for the whole time navigation is active.
+    // Keep the camera in the driving view for the whole time navigation is active.
     LaunchedEffect(isNavigating) {
         viewModel.setNavigating(isNavigating)
     }
@@ -206,15 +212,15 @@ fun MapScreen(
     val locationPuck = uiState.userLocation?.let { location ->
         LocationPuckState(location = location, palette = puckPalette)
     }
-    val alertOverlay = if (uiState.alerts.isEmpty() && uiState.trafficJams.isEmpty() && uiState.deFlockCameras.isEmpty()) {
-        null
-    } else {
-        AlertOverlayState(
-            alerts = uiState.alerts,
-            trafficJams = uiState.trafficJams,
-            cameras = uiState.deFlockCameras,
-        )
-    }
+    // The switches ride along with the overlay, so toggling live reports or traffic jams updates
+    // the map layers at once without waiting for the next poll.
+    val alertOverlay = AlertOverlayState(
+        alerts = uiState.alerts,
+        trafficJams = uiState.trafficJams,
+        cameras = uiState.deFlockCameras,
+        liveWazeReportsEnabled = uiState.settings.liveWazeReportsActive,
+        trafficJamsEnabled = uiState.settings.isAlertCategoryVisible(RoadAlertCategory.TRAFFIC_JAM),
+    )
     val selectedAlert = uiState.selectedAlert
     val selectedCamera = uiState.selectedCamera
     val hudState = speedHudState(
@@ -241,6 +247,15 @@ fun MapScreen(
     var shortcutTarget by remember { mutableStateOf<PlaceShortcut?>(null) }
     var focusSignal by remember { mutableStateOf(0) }
     var sheetExpanded by remember { mutableStateOf(false) }
+    // True while the speed HUD and alert cards are not hidden by an active search or open sheet.
+    val hudVisible = !searchState.isFieldFocused && !sheetExpanded
+    // The full tapped-alert card and its map spotlight show near the top while inspecting. They
+    // stay away from the route preview, where the sheet already owns the screen.
+    val showTappedAlert = selectedAlert != null && !previewActive && (isNavigating || hudVisible)
+    val tappedAlert = selectedAlert?.takeIf { showTappedAlert }
+    val passiveAlert = uiState.passiveAlert
+    // Screen position of the tapped alert pin, updated by the map as the camera moves.
+    var spotlightPosition by remember { mutableStateOf<Offset?>(null) }
     // True while the camera follows the puck. The Recenter button shows only when it is false.
     var cameraFollowing by remember { mutableStateOf(true) }
     val showRecenter = !cameraFollowing
@@ -370,12 +385,16 @@ fun MapScreen(
             MapCanvas(
                 styleJson = uiState.styleJson,
                 buildings3D = uiState.settings.buildings3D,
+                viewMode = uiState.settings.mapViewMode,
+                autoZoom = uiState.settings.autoZoom,
                 driveState = uiState.driveState,
                 recenterRequest = uiState.recenterRequest,
                 routeOverlay = routeOverlay,
                 offRoute = navigation?.isOffRoute == true,
                 locationPuck = locationPuck,
                 alertOverlay = alertOverlay,
+                spotlightLocation = tappedAlert?.location,
+                onSpotlightPositionChanged = { position -> spotlightPosition = position },
                 onAlertTapped = viewModel::onAlertTapped,
                 onCameraTapped = viewModel::onCameraTapped,
                 onRouteTapped = searchViewModel::onRouteSelected,
@@ -383,25 +402,58 @@ fun MapScreen(
                 onFollowChanged = { following -> cameraFollowing = following },
                 modifier = Modifier.fillMaxSize(),
             )
+            // Soft spotlight on the tapped alert pin, above the map and below the controls and
+            // cards. It has no pointer input, so map gestures still work.
+            AlertSpotlightOverlay(
+                position = if (tappedAlert != null) spotlightPosition else null,
+                modifier = Modifier.fillMaxSize(),
+            )
 
             if (navigation != null) {
-                // Active navigation: instruction banner on top, cards, HUD, recenter, and trip bar
-                // at the bottom. No search sheet is shown, so nothing collides with the panels.
+                // Active navigation: instruction banner on top, tapped or passive alert below it,
+                // HUD, recenter, and trip bar at the bottom. No search sheet is shown, so nothing
+                // collides with the panels.
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing),
                 ) {
-                    NavigationInstructionBanner(
-                        instruction = navigation.step?.instruction
-                            ?: stringResource(R.string.navigation_follow_route),
-                        icon = navigation.step?.icon ?: ManeuverIcon.STRAIGHT,
-                        distanceMeters = navigation.distanceToStepMeters,
+                    Column(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
                             .padding(start = 16.dp, end = 16.dp, top = 12.dp),
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        NavigationInstructionBanner(
+                            instruction = navigation.step?.instruction
+                                ?: stringResource(R.string.navigation_follow_route),
+                            icon = navigation.step?.icon ?: ManeuverIcon.STRAIGHT,
+                            distanceMeters = navigation.distanceToStepMeters,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        // A tapped alert opens the full card below the banner. A passive pop-up
+                        // stays compact below the banner, so the maneuver banner is never covered.
+                        if (tappedAlert != null) {
+                            Spacer(Modifier.height(10.dp))
+                            AlertDetailsCard(
+                                details = tappedAlert,
+                                userLocation = uiState.userLocation?.coordinate,
+                                thumbsUpActive = tappedAlert.id in uiState.confirmedAlertIds,
+                                onThumbsUpClick = { viewModel.onAlertThumbsUp(tappedAlert.id) },
+                                onDismiss = viewModel::onAlertDismissed,
+                            )
+                        } else if (passiveAlert != null) {
+                            Spacer(Modifier.height(8.dp))
+                            CompactAlertDetailsCard(
+                                details = passiveAlert,
+                                userLocation = uiState.userLocation?.coordinate,
+                                thumbsUpActive = passiveAlert.id in uiState.confirmedAlertIds,
+                                onThumbsUpClick = { viewModel.onAlertThumbsUp(passiveAlert.id) },
+                                onDismiss = viewModel::onPassiveAlertDismissed,
+                            )
+                        }
+                    }
 
                     Column(
                         modifier = Modifier
@@ -415,13 +467,6 @@ fun MapScreen(
                                 camera = selectedCamera,
                                 userLocation = uiState.userLocation?.coordinate,
                                 onDismiss = viewModel::onCameraDismissed,
-                            )
-                            Spacer(Modifier.height(10.dp))
-                        } else if (selectedAlert != null) {
-                            AlertDetailsCard(
-                                details = selectedAlert,
-                                userLocation = uiState.userLocation?.coordinate,
-                                onDismiss = viewModel::onAlertDismissed,
                             )
                             Spacer(Modifier.height(10.dp))
                         }
@@ -475,33 +520,22 @@ fun MapScreen(
                         .windowInsetsPadding(WindowInsets.safeDrawing),
                 ) {
                     // Settings stays at the top-right above the scrim, so the map stays easy to
-                    // control while searching. The Recenter button fades in just left of it only
-                    // while the camera is not following the puck, and keeps Settings in place.
-                    MapActionButton(
-                        onClick = onOpenSettings,
-                        contentDescription = stringResource(R.string.open_settings),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(end = 16.dp, top = 12.dp),
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Filled.Settings,
-                                contentDescription = null,
-                            )
-                        },
-                    )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(end = 82.dp, top = 12.dp),
-                    ) {
-                        AnimatedVisibility(
-                            visible = showRecenter,
-                            enter = fadeIn(),
-                            exit = fadeOut(),
-                        ) {
-                            RecenterButton(onClick = viewModel::onRecenterRequested)
-                        }
+                    // control while searching. It steps aside while the tapped alert card fills
+                    // the top of the screen; the Recenter button stays at the bottom-left.
+                    if (!showTappedAlert) {
+                        MapActionButton(
+                            onClick = onOpenSettings,
+                            contentDescription = stringResource(R.string.open_settings),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(end = 16.dp, top = 12.dp),
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Settings,
+                                    contentDescription = null,
+                                )
+                            },
+                        )
                     }
                     // The route preview puts a back button at the top-left, like Waze, to close the
                     // preview and return to the "Where to?" sheet.
@@ -520,13 +554,26 @@ fun MapScreen(
                             },
                         )
                     }
+                    // Tapped alert inspection card: near the top below the status bar, clear of the
+                    // map spotlight in the center and the bottom controls.
+                    if (tappedAlert != null) {
+                        AlertDetailsCard(
+                            details = tappedAlert,
+                            userLocation = uiState.userLocation?.coordinate,
+                            thumbsUpActive = tappedAlert.id in uiState.confirmedAlertIds,
+                            onThumbsUpClick = { viewModel.onAlertThumbsUp(tappedAlert.id) },
+                            onDismiss = viewModel::onAlertDismissed,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                        )
+                    }
 
                     // The speed cluster sits at the bottom-right, anchored just above the resting
                     // sheet peek height (or just above the route preview sheet, which is taller)
                     // and clear of the Recenter button and the sheet edge. Cards stack above it.
                     // The speed cluster fades out while the search bar is focused (keyboard open)
                     // or the sheet is expanded.
-                    val hudVisible = !searchState.isFieldFocused && !sheetExpanded
                     val hudBottom = (if (previewActive) previewSheetHeight else peekContentHeight) + 12.dp
                     Column(
                         modifier = Modifier
@@ -543,20 +590,34 @@ fun MapScreen(
                                     onDismiss = viewModel::onCameraDismissed,
                                 )
                                 Spacer(Modifier.height(10.dp))
-                            } else if (selectedAlert != null) {
-                                AlertDetailsCard(
-                                    details = selectedAlert,
+                            } else if (passiveAlert != null && !showTappedAlert) {
+                                // Passive pop-up while driving: compact at the bottom above the
+                                // search bar, so it does not cover the map or the top controls.
+                                CompactAlertDetailsCard(
+                                    details = passiveAlert,
                                     userLocation = uiState.userLocation?.coordinate,
-                                    onDismiss = viewModel::onAlertDismissed,
+                                    thumbsUpActive = passiveAlert.id in uiState.confirmedAlertIds,
+                                    onThumbsUpClick = { viewModel.onAlertThumbsUp(passiveAlert.id) },
+                                    onDismiss = viewModel::onPassiveAlertDismissed,
                                 )
                                 Spacer(Modifier.height(10.dp))
                             }
                         }
+                        // Recenter sits at the bottom-left, across from the speed HUD, so it stays
+                        // usable while a tapped alert card is open at the top and clear of the
+                        // sheet and the speed cluster.
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.End,
                         ) {
+                            AnimatedVisibility(
+                                visible = showRecenter,
+                                enter = fadeIn(),
+                                exit = fadeOut(),
+                            ) {
+                                RecenterButton(onClick = viewModel::onRecenterRequested)
+                            }
+                            Spacer(Modifier.weight(1f))
                             AnimatedVisibility(
                                 visible = hudVisible,
                                 enter = fadeIn(),

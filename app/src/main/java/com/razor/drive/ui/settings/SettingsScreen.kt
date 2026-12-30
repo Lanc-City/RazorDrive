@@ -183,6 +183,8 @@ private fun categorySummary(category: SettingsCategory, settings: AppSettings): 
     SettingsCategory.MAP -> stringResource(
         R.string.settings_summary_map,
         stringResource(settings.mapStyle.labelRes),
+        stringResource(settings.mapViewMode.labelRes),
+        onOffText(settings.autoZoom),
         onOffText(settings.buildings3D),
         onOffText(settings.speedLimitWarning),
     )

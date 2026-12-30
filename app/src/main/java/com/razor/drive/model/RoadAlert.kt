@@ -32,9 +32,15 @@ data class RoadAlert(
     val category: RoadAlertCategory,
     val location: GeoPoint,
     val roadName: String? = null,
+    /** Optional cross-street, neighborhood, or landmark context from the source. */
+    val context: String? = null,
     val description: String? = null,
+    /** Name of the driver who reported the alert, or null when the source gives none. */
+    val reporter: String? = null,
     /** Time the report was made, or null when the source gave no usable time. */
     val reportedAtMillis: Long? = null,
+    /** Thumbs-up votes on the report, or 0 when the source gives none. */
+    val thumbsUpCount: Int = 0,
 )
 
 /** One traffic jam line with a level from 0 (light) to 5 (stopped). */

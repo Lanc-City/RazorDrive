@@ -19,8 +19,11 @@ class AlertSelectionTest {
         category = RoadAlertCategory.POLICE,
         location = GeoPoint(48.8580, 2.2940),
         roadName = "Avenue Anatole France",
+        context = "Near Champ de Mars",
         description = "Speed trap",
+        reporter = "wazer_1",
         reportedAtMillis = 1_700_000_000_000L,
+        thumbsUpCount = 14,
     )
     private val crash = RoadAlert(
         id = "crash-1",
@@ -53,8 +56,11 @@ class AlertSelectionTest {
         assertEquals(RoadAlertCategory.POLICE, resolved.category)
         assertEquals(police.location, resolved.location)
         assertEquals("Avenue Anatole France", resolved.roadName)
+        assertEquals("Near Champ de Mars", resolved.context)
         assertEquals("Speed trap", resolved.description)
+        assertEquals("wazer_1", resolved.reporter)
         assertEquals(1_700_000_000_000L, resolved.reportedAtMillis)
+        assertEquals(14, resolved.thumbsUpCount)
         assertNull(resolved.jamLevel)
 
         val resolvedJam = AlertTap("jam-1", RoadAlertCategory.TRAFFIC_JAM).resolveIn(feed)!!
@@ -65,6 +71,8 @@ class AlertSelectionTest {
         assertEquals(jam.points, resolvedJam.jamPoints)
         assertEquals(jam.points.first(), resolvedJam.location)
         assertEquals(1_699_999_700_000L, resolvedJam.reportedAtMillis)
+        assertEquals(0, resolvedJam.thumbsUpCount)
+        assertEquals(0, AlertTap("crash-1", RoadAlertCategory.CRASH).resolveIn(feed)!!.thumbsUpCount)
     }
 
     @Test
@@ -101,6 +109,44 @@ class AlertSelectionTest {
         assertEquals("59 min ago", formatReportAge(now - 59 * 60_000L, now))
         assertEquals("1 h ago", formatReportAge(now - 60 * 60_000L, now))
         assertEquals("2 h ago", formatReportAge(now - 125 * 60_000L, now))
+    }
+
+    @Test
+    fun formatReportAttribution_addsOptionalReporterToAge() {
+        val now = 1_700_000_000_000L
+        val reportedAt = now - 27 * 60_000L
+
+        assertEquals("27 min ago by usa_yvpoibml", formatReportAttribution(reportedAt, "usa_yvpoibml", now))
+        assertEquals("27 min ago", formatReportAttribution(reportedAt, null, now))
+        assertEquals("27 min ago", formatReportAttribution(reportedAt, "   ", now))
+        assertEquals("Reported by usa_yvpoibml", formatReportAttribution(null, " usa_yvpoibml ", now))
+        assertNull(formatReportAttribution(null, null, now))
+        assertNull(formatReportAttribution(null, "  ", now))
+    }
+
+    @Test
+    fun contextLine_joinsRoadAndContextAndFallsBackToDescription() {
+        val base = AlertDetails(
+            id = "a1",
+            category = RoadAlertCategory.POLICE,
+            location = police.location,
+        )
+
+        assertEquals(
+            "SR-74 · Carlisle Ave Near West Manchester",
+            base.copy(roadName = "SR-74", context = "Carlisle Ave Near West Manchester").contextLine(),
+        )
+        assertEquals(
+            "Market Street · Speed trap",
+            base.copy(roadName = "Market Street", description = "Speed trap").contextLine(),
+        )
+        assertEquals(
+            "Market Street · Speed trap",
+            base.copy(roadName = "Market Street", context = "Market Street", description = "Speed trap").contextLine(),
+        )
+        assertEquals("Market Street", base.copy(roadName = "Market Street", context = " ", description = "").contextLine())
+        assertEquals("Near 2nd Street", base.copy(roadName = null, context = "Near 2nd Street").contextLine())
+        assertNull(base.contextLine())
     }
 
     @Test

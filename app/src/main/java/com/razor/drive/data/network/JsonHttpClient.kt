@@ -96,7 +96,7 @@ class JsonHttpClient(
         const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
 
         /** Identifies RazorDrive to the public OpenStreetMap services. */
-        const val USER_AGENT = "RazorDrive/0.2.0 (Android; com.razor.drive)"
+        const val USER_AGENT = "RazorDrive/0.3.0 (Android; com.razor.drive)"
 
         fun createClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(6, TimeUnit.SECONDS)

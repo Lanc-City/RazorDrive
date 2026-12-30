@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.razor.drive.model.AppSettings
 import com.razor.drive.model.AlertDistance
 import com.razor.drive.model.MapStyle
+import com.razor.drive.model.MapViewMode
 import com.razor.drive.model.ThemeMode
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
@@ -22,6 +23,10 @@ interface SettingsRepository {
     val settings: Flow<AppSettings>
 
     suspend fun setMapStyle(style: MapStyle)
+
+    suspend fun setMapViewMode(mode: MapViewMode)
+
+    suspend fun setAutoZoom(enabled: Boolean)
 
     suspend fun setBuildings3D(enabled: Boolean)
 
@@ -75,6 +80,10 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
                 mapStyle = preferences[Keys.MAP_STYLE]
                     ?.let { name -> MapStyle.entries.firstOrNull { it.name == name } }
                     ?: defaults.mapStyle,
+                mapViewMode = preferences[Keys.MAP_VIEW_MODE]
+                    ?.let { name -> MapViewMode.entries.firstOrNull { it.name == name } }
+                    ?: defaults.mapViewMode,
+                autoZoom = preferences[Keys.AUTO_ZOOM] ?: defaults.autoZoom,
                 buildings3D = preferences[Keys.BUILDINGS_3D] ?: defaults.buildings3D,
                 themeMode = preferences[Keys.THEME_MODE]
                     ?.let { name -> ThemeMode.entries.firstOrNull { it.name == name } }
@@ -101,6 +110,14 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
 
     override suspend fun setMapStyle(style: MapStyle) {
         dataStore.edit { it[Keys.MAP_STYLE] = style.name }
+    }
+
+    override suspend fun setMapViewMode(mode: MapViewMode) {
+        dataStore.edit { it[Keys.MAP_VIEW_MODE] = mode.name }
+    }
+
+    override suspend fun setAutoZoom(enabled: Boolean) {
+        dataStore.edit { it[Keys.AUTO_ZOOM] = enabled }
     }
 
     override suspend fun setBuildings3D(enabled: Boolean) {
@@ -173,6 +190,8 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
 
     private object Keys {
         val MAP_STYLE = stringPreferencesKey("map_style")
+        val MAP_VIEW_MODE = stringPreferencesKey("map_view_mode")
+        val AUTO_ZOOM = booleanPreferencesKey("auto_zoom")
         val BUILDINGS_3D = booleanPreferencesKey("buildings_3d")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")

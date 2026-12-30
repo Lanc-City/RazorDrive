@@ -5,6 +5,7 @@ import com.razor.drive.model.CameraPose
 import com.razor.drive.model.DefaultLocation
 import com.razor.drive.model.DriveState
 import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.MapViewMode
 import com.razor.drive.model.normalizeBearing
 import kotlin.math.roundToInt
 
@@ -32,6 +33,8 @@ import kotlin.math.roundToInt
  * @property drivingLateralAnchorFraction Horizontal resting place of the puck in the driving view,
  * as a fraction of the map width from the left. 0.5 is the center; 0.46 shifts the puck slightly
  * left so it stays clear of the bottom-right MPH and speed limit cluster.
+ * @property autoTiltMinZoom Lowest following zoom where Auto mode still tilts the map. Below this
+ * zoom the Auto view stays flat, so a zoomed-out map is easy to read.
  * @property followTimeConstantSeconds Smoothing time constant for continuous follow updates while driving.
  * @property transitionTimeConstantSeconds Smoothing time constant for browsing/driving transitions and recentering.
  */
@@ -50,6 +53,7 @@ data class CameraTuning(
     val drivingZoomSpeedMph: Float = 65f,
     val drivingAnchorFraction: Double = 0.72,
     val drivingLateralAnchorFraction: Double = 0.46,
+    val autoTiltMinZoom: Double = 16.5,
     val followTimeConstantSeconds: Double = 0.30,
     val transitionTimeConstantSeconds: Double = 0.55,
 ) {
@@ -71,6 +75,7 @@ data class CameraTuning(
         require(drivingLateralAnchorFraction in 0.35..0.5) {
             "drivingLateralAnchorFraction must keep the puck at or left of the horizontal center"
         }
+        require(autoTiltMinZoom >= 0.0) { "autoTiltMinZoom must not be negative" }
         require(followTimeConstantSeconds > 0.0 && transitionTimeConstantSeconds > 0.0) {
             "time constants must be positive"
         }
@@ -119,13 +124,15 @@ fun drivingViewportPadding(
  *
  * - Browsing: flat 2D (tilt = 0) and north-up (bearing = 0) before the first location fix. After a
  *   user gesture it stays where the user left the map until [recenter].
- * - Driving: close-up 3D heading-up view (tilt = [CameraTuning.drivingTilt], zoom from
- *   [CameraTuning.drivingZoomFor]: close in the city and capped close on the highway, bearing =
- *   heading) centered on the location. It is active whenever a location fix is known, in free
- *   driving and in active navigation, and never eases back to flat 2D when the speed drops or
- *   between follow updates. In free driving, crossing [CameraTuning.enterDrivingSpeedMph] upward
- *   re-engages following as driving begins. The camera animator places the target low in the map
- *   while [anchorsPuck] is true, with the road ahead above it.
+ * - Driving: close-up heading-up view centered on the location. It is active whenever a location
+ *   fix is known, in free driving and in active navigation. The zoom follows
+ *   [CameraTuning.drivingZoomFor] when Auto zoom is on, or stays at the fixed close zoom when Auto
+ *   zoom is off. The pitch follows the selected [MapViewMode]: 3D keeps
+ *   [CameraTuning.drivingTilt], 2D keeps 0, and Auto tilts only while driving at speed or
+ *   navigating and the zoom is not zoomed out. In free driving, crossing
+ *   [CameraTuning.enterDrivingSpeedMph] upward re-engages following as driving begins. The camera
+ *   animator places the target low in the map while [anchorsPuck] is true, with the road ahead
+ *   above it.
  * - Overview: a free pose chosen by the app, for example to fit a route preview. It pauses following
  *   until [recenter] or until driving starts.
  *
@@ -135,6 +142,14 @@ class CameraController(val tuning: CameraTuning = CameraTuning()) {
 
     /** Current camera mode: [CameraMode.BROWSING] before the first fix, then [CameraMode.DRIVING]. */
     var mode: CameraMode = CameraMode.BROWSING
+        private set
+
+    /** Selected map view mode. Changes the desired pitch on the next pose read. */
+    var viewMode: MapViewMode = MapViewMode.THREE_D
+        private set
+
+    /** True to change the driving zoom with speed; false keeps the fixed close driving zoom. */
+    var autoZoom: Boolean = true
         private set
 
     /** True while the camera automatically follows the driver and heading. */
@@ -177,15 +192,48 @@ class CameraController(val tuning: CameraTuning = CameraTuning()) {
             if (!isFollowing) return freePose
             val fix = driveState.fix ?: return browsePose(tuning.defaultBrowsingPose.target)
             return when (mode) {
-                CameraMode.DRIVING -> CameraPose(
-                    target = fix,
-                    zoom = tuning.drivingZoomFor(driveState.speedMph),
-                    tilt = tuning.drivingTilt,
-                    bearing = normalizeBearing(driveState.headingDegrees.toDouble()),
-                )
+                CameraMode.DRIVING -> {
+                    val zoom = drivingZoomFor(driveState.speedMph)
+                    CameraPose(
+                        target = fix,
+                        zoom = zoom,
+                        tilt = drivingTilt(zoom),
+                        bearing = normalizeBearing(driveState.headingDegrees.toDouble()),
+                    )
+                }
                 CameraMode.BROWSING -> browsePose(fix)
             }
         }
+
+    private fun drivingZoomFor(speedMph: Float): Double =
+        if (autoZoom) tuning.drivingZoomFor(speedMph) else tuning.drivingZoomSlow
+
+    private fun drivingTilt(zoom: Double): Double = when (viewMode) {
+        MapViewMode.THREE_D -> tuning.drivingTilt
+        MapViewMode.TWO_D -> 0.0
+        MapViewMode.AUTO -> if (autoTiltActive() && zoom >= tuning.autoTiltMinZoom) {
+            tuning.drivingTilt
+        } else {
+            0.0
+        }
+    }
+
+    /** Auto mode tilts only while navigating or driving at speed. */
+    private fun autoTiltActive(): Boolean = driveState.isNavigating || drivingAtSpeed
+
+    /** Changes the map view mode at once. The camera animates to the new pose on the next update. */
+    fun setViewMode(mode: MapViewMode) {
+        if (viewMode == mode) return
+        viewMode = mode
+        transitionId++
+    }
+
+    /** Turns speed-based zoom on or off without changing the selected map view mode. */
+    fun setAutoZoom(enabled: Boolean) {
+        if (autoZoom == enabled) return
+        autoZoom = enabled
+        transitionId++
+    }
 
     private fun browsePose(target: GeoPoint): CameraPose = CameraPose(
         target = target,
@@ -278,4 +326,19 @@ class CameraController(val tuning: CameraTuning = CameraTuning()) {
         )
         transitionId++
     }
+}
+
+/**
+ * Builds the camera inputs from the raw device drive state and the latest [GlideFrame].
+ *
+ * The glided puck position and heading go to the camera so it moves smoothly with the puck. Speed
+ * stays the raw device speed. The glide pace can spike from GPS jitter at rest, so it must not
+ * re-engage camera following or change the driving zoom while the user browses the map.
+ */
+internal fun cameraDriveState(drive: DriveState, frame: GlideFrame?): DriveState {
+    if (frame == null) return drive
+    return drive.copy(
+        fix = frame.coordinate,
+        headingDegrees = frame.headingDegrees ?: drive.headingDegrees,
+    )
 }

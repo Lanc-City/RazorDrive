@@ -13,6 +13,10 @@ enum class ThemeMode(@param:StringRes val labelRes: Int) {
 /** User preferences that persist across launches. */
 data class AppSettings(
     val mapStyle: MapStyle = MapStyle.DAY,
+    /** Chosen map view: tilted 3D, automatic tilt, or flat 2D. */
+    val mapViewMode: MapViewMode = MapViewMode.THREE_D,
+    /** True to change the driving zoom with speed. Independent of [mapViewMode]. */
+    val autoZoom: Boolean = true,
     val buildings3D: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,

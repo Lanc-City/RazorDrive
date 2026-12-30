@@ -3,6 +3,7 @@ package com.razor.drive.ui.map
 import android.content.Context
 import android.graphics.PointF
 import android.graphics.RectF
+import android.util.Log
 import com.razor.drive.R
 import com.razor.drive.model.CameraPose
 import com.razor.drive.model.DeFlockCamera
@@ -126,9 +127,11 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
     }
 
     /**
-     * Draws [overlay] live road reports: traffic jam lines under the route lines, alert pins above
-     * them, and the puck always on top. Pass null to clear them. Pin images are registered again on
-     * every style load, so markers keep showing after a style switch.
+     * Draws [overlay] live road reports: traffic jam lines, alert pins, and camera pins, with the
+     * overlay switches applied at once. Jam lines stay below alert pins and route lines, and the
+     * puck stays on top. The jam source and layer are reused across polls and switch changes; pass
+     * null to clear everything. Pin images are registered again on every style load so markers keep
+     * showing after a style switch.
      */
     fun setAlertOverlay(overlay: AlertOverlayState?) {
         alertOverlay = overlay
@@ -189,6 +192,18 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
             paddingPx = paddingPx,
             density = context.resources.displayMetrics.density,
         )
+    }
+
+    /**
+     * Screen position of [point] in pixels relative to the map view, or null when the style is not
+     * ready or the projection is not usable yet. Used to center the alert spotlight.
+     */
+    fun projectToScreen(point: GeoPoint): PointF? {
+        return try {
+            map.projection.toScreenLocation(LatLng(point.latitude, point.longitude))
+        } catch (_: RuntimeException) {
+            null
+        }
     }
 
     private fun applyBuildings3D(style: Style, enabled: Boolean) {
@@ -417,15 +432,28 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         }
     }
 
-    /** Draws the alert overlay from scratch: registers pin images, replaces sources, rebuilds layers. */
+    /**
+     * Updates the alert overlay: registers pin images, updates each GeoJSON source, and creates the
+     * jam, alert pin, and camera layers only when they are missing. Later polls reuse the sources
+     * and layers through setGeoJson and visibility changes. Pass null to clear everything.
+     */
     private fun renderAlertOverlay(style: Style, overlay: AlertOverlayState?) {
-        removeAlertOverlay(style)
-        if (overlay != null) {
-            ensureAlertIcons(style)
-            addAlertSources(style, overlay)
-            addAlertLayers(style, overlay)
+        if (overlay == null) {
+            removeAlertOverlay(style)
+            Log.d(TAG, "Traffic jam line features rendered: 0")
+            return
         }
-        raisePuck(style)
+        val wazeVisible = overlay.liveWazeReportsEnabled
+        val markers = if (wazeVisible) overlay.alerts.filter { it.category in markerAlertCategories } else emptyList()
+        val showJams = wazeVisible && overlay.trafficJamsEnabled
+        val jams = if (showJams) overlay.trafficJams else emptyList()
+        if (markers.isNotEmpty()) ensureAlertIcons(style)
+
+        var layerAdded = updateJamLayer(style, jams, visible = showJams)
+        if (updateAlertMarkerLayer(style, markers)) layerAdded = true
+        if (updateCameraMarkerLayer(style, overlay.cameras)) layerAdded = true
+        // Newly added layers can land above the puck; put the puck back on top when that happens.
+        if (layerAdded) raisePuck(style)
     }
 
     /** Registers every category pin bitmap on [style]. MapLibre drops images when the style changes. */
@@ -442,21 +470,25 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         }
     }
 
-    private fun addAlertSources(style: Style, overlay: AlertOverlayState) {
-        if (overlay.trafficJams.isNotEmpty()) {
-            style.addSource(GeoJsonSource(SOURCE_JAM_LINES, jamFeatureCollection(overlay.trafficJams)))
+    /**
+     * Creates or updates the dedicated traffic jam source and LineLayer. The source and layer stay
+     * on the style across polls and switch changes; only the GeoJSON data and visibility change.
+     * The layer is inserted below existing layers that must stay above jam lines, such as route
+     * lines and alert pins. Returns true when the layer was added to the style.
+     */
+    private fun updateJamLayer(style: Style, jams: List<TrafficJam>, visible: Boolean): Boolean {
+        val rendered = if (visible) trafficJamLineCount(jams) else 0
+        val geoJson = if (visible) trafficJamFeatureCollection(jams) else EMPTY_COLLECTION
+        val source = style.getSourceAs<GeoJsonSource>(SOURCE_JAM_LINES)
+        if (source == null) {
+            style.addSource(GeoJsonSource(SOURCE_JAM_LINES, geoJson))
+        } else {
+            source.setGeoJson(geoJson)
         }
-        val markers = overlay.alerts.filter { it.category in markerAlertCategories }
-        if (markers.isNotEmpty()) {
-            style.addSource(GeoJsonSource(SOURCE_ALERTS, alertFeatureCollection(markers)))
-        }
-        if (overlay.cameras.isNotEmpty()) {
-            style.addSource(GeoJsonSource(SOURCE_DEFLOCK_CAMERAS, cameraFeatureCollection(overlay.cameras)))
-        }
-    }
 
-    private fun addAlertLayers(style: Style, overlay: AlertOverlayState) {
-        if (overlay.trafficJams.isNotEmpty()) {
+        var layerAdded = false
+        val existingLayer = style.getLayer(LAYER_JAM_LINES)
+        if (existingLayer == null) {
             val jamLayer = LineLayer(LAYER_JAM_LINES, SOURCE_JAM_LINES).apply {
                 setProperties(
                     PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -464,49 +496,92 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
                     PropertyFactory.lineColor(Expression.toColor(Expression.get(PROP_JAM_COLOR))),
                     PropertyFactory.lineWidth(8f),
                     PropertyFactory.lineOpacity(0.9f),
+                    PropertyFactory.visibility(if (visible) Property.VISIBLE else Property.NONE),
                 )
             }
-            // Keep jam lines under the route lines when a route is shown.
-            val routeAnchor = listOf(LAYER_SELECTED_CASING, LAYER_ALTERNATIVE_CASING)
-                .firstOrNull { style.getLayer(it) != null }
-            if (routeAnchor != null) {
-                style.addLayerBelow(jamLayer, routeAnchor)
+            val anchor = JAM_BELOW_ANCHORS.firstOrNull { style.getLayer(it) != null }
+            if (anchor != null) {
+                style.addLayerBelow(jamLayer, anchor)
             } else {
                 style.addLayer(jamLayer)
             }
+            layerAdded = true
+        } else {
+            existingLayer.setProperties(PropertyFactory.visibility(if (visible) Property.VISIBLE else Property.NONE))
         }
-        val markers = overlay.alerts.filter { it.category in markerAlertCategories }
-        if (markers.isNotEmpty()) {
-            val iconExpression = Expression.match(
-                Expression.get(PROP_CATEGORY),
-                Expression.literal(alertIconId(RoadAlertCategory.HAZARD)),
-                Expression.stop(RoadAlertCategory.POLICE.name, alertIconId(RoadAlertCategory.POLICE)),
-                Expression.stop(RoadAlertCategory.SPEED_CAMERA.name, alertIconId(RoadAlertCategory.SPEED_CAMERA)),
-                Expression.stop(RoadAlertCategory.CRASH.name, alertIconId(RoadAlertCategory.CRASH)),
-                Expression.stop(RoadAlertCategory.HAZARD.name, alertIconId(RoadAlertCategory.HAZARD)),
-                Expression.stop(RoadAlertCategory.ROADWORKS.name, alertIconId(RoadAlertCategory.ROADWORKS)),
-                Expression.stop(RoadAlertCategory.CLOSURE.name, alertIconId(RoadAlertCategory.CLOSURE)),
-            )
-            val symbols = SymbolLayer(LAYER_ALERTS, SOURCE_ALERTS).withProperties(
-                PropertyFactory.iconImage(iconExpression),
-                PropertyFactory.iconSize(1f),
-                PropertyFactory.iconAllowOverlap(true),
-                PropertyFactory.iconIgnorePlacement(true),
-            )
-            style.addLayer(symbols)
-        }
-        if (overlay.cameras.isNotEmpty()) {
-            val cameraSymbols = SymbolLayer(LAYER_DEFLOCK_CAMERAS, SOURCE_DEFLOCK_CAMERAS).withProperties(
-                PropertyFactory.iconImage(DEFLOCK_ICON_ID),
-                PropertyFactory.iconSize(1f),
-                PropertyFactory.iconAllowOverlap(true),
-                PropertyFactory.iconIgnorePlacement(true),
-            )
-            style.addLayer(cameraSymbols)
-        }
+        Log.d(TAG, "Traffic jam line features rendered: $rendered")
+        return layerAdded
     }
 
-    /** Removes the alert layers and adds them again on top of the current route overlay. */
+    /** Creates or updates the alert pin source and symbol layer. Returns true when a layer was added. */
+    private fun updateAlertMarkerLayer(style: Style, markers: List<RoadAlert>): Boolean {
+        val source = style.getSourceAs<GeoJsonSource>(SOURCE_ALERTS)
+        if (source == null) {
+            if (markers.isEmpty()) return false
+            style.addSource(GeoJsonSource(SOURCE_ALERTS, alertFeatureCollection(markers)))
+        } else {
+            source.setGeoJson(if (markers.isEmpty()) EMPTY_COLLECTION else alertFeatureCollection(markers))
+        }
+        val existingLayer = style.getLayer(LAYER_ALERTS)
+        if (existingLayer != null) {
+            existingLayer.setProperties(
+                PropertyFactory.visibility(if (markers.isEmpty()) Property.NONE else Property.VISIBLE),
+            )
+            return false
+        }
+        if (markers.isEmpty()) return false
+        val iconExpression = Expression.match(
+            Expression.get(PROP_CATEGORY),
+            Expression.literal(alertIconId(RoadAlertCategory.HAZARD)),
+            Expression.stop(RoadAlertCategory.POLICE.name, alertIconId(RoadAlertCategory.POLICE)),
+            Expression.stop(RoadAlertCategory.SPEED_CAMERA.name, alertIconId(RoadAlertCategory.SPEED_CAMERA)),
+            Expression.stop(RoadAlertCategory.CRASH.name, alertIconId(RoadAlertCategory.CRASH)),
+            Expression.stop(RoadAlertCategory.HAZARD.name, alertIconId(RoadAlertCategory.HAZARD)),
+            Expression.stop(RoadAlertCategory.ROADWORKS.name, alertIconId(RoadAlertCategory.ROADWORKS)),
+            Expression.stop(RoadAlertCategory.CLOSURE.name, alertIconId(RoadAlertCategory.CLOSURE)),
+        )
+        val symbols = SymbolLayer(LAYER_ALERTS, SOURCE_ALERTS).withProperties(
+            PropertyFactory.iconImage(iconExpression),
+            PropertyFactory.iconSize(1f),
+            PropertyFactory.iconAllowOverlap(true),
+            PropertyFactory.iconIgnorePlacement(true),
+        )
+        style.addLayer(symbols)
+        return true
+    }
+
+    /** Creates or updates the DeFlock camera source and symbol layer. Returns true when a layer was added. */
+    private fun updateCameraMarkerLayer(style: Style, cameras: List<DeFlockCamera>): Boolean {
+        val source = style.getSourceAs<GeoJsonSource>(SOURCE_DEFLOCK_CAMERAS)
+        if (source == null) {
+            if (cameras.isEmpty()) return false
+            style.addSource(GeoJsonSource(SOURCE_DEFLOCK_CAMERAS, cameraFeatureCollection(cameras)))
+        } else {
+            source.setGeoJson(if (cameras.isEmpty()) EMPTY_COLLECTION else cameraFeatureCollection(cameras))
+        }
+        val existingLayer = style.getLayer(LAYER_DEFLOCK_CAMERAS)
+        if (existingLayer != null) {
+            existingLayer.setProperties(
+                PropertyFactory.visibility(if (cameras.isEmpty()) Property.NONE else Property.VISIBLE),
+            )
+            return false
+        }
+        if (cameras.isEmpty()) return false
+        val cameraSymbols = SymbolLayer(LAYER_DEFLOCK_CAMERAS, SOURCE_DEFLOCK_CAMERAS).withProperties(
+            PropertyFactory.iconImage(DEFLOCK_ICON_ID),
+            PropertyFactory.iconSize(1f),
+            PropertyFactory.iconAllowOverlap(true),
+            PropertyFactory.iconIgnorePlacement(true),
+        )
+        style.addLayer(cameraSymbols)
+        return true
+    }
+
+    /**
+     * Removes the alert layers and adds them again above the current route overlay using the
+     * existing sources: jam lines below the route lines, alert pins and camera pins above them.
+     * Called when the route overlay changes, not on every poll.
+     */
     private fun raiseAlertLayers(style: Style) {
         val overlay = alertOverlay ?: return
         if (style.getLayer(LAYER_ALERTS) == null &&
@@ -516,7 +591,7 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
             return
         }
         removeAlertLayers(style)
-        addAlertLayers(style, overlay)
+        renderAlertOverlay(style, overlay)
     }
 
     /** Brings the location puck back above every other overlay layer. */
@@ -552,19 +627,6 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
             cameras.map { camera ->
                 Feature.fromGeometry(Point.fromLngLat(camera.location.longitude, camera.location.latitude)).apply {
                     addStringProperty(PROP_ID, camera.id)
-                }
-            },
-        ).toJson()
-
-    private fun jamFeatureCollection(jams: List<TrafficJam>): String =
-        FeatureCollection.fromFeatures(
-            jams.map { jam ->
-                Feature.fromGeometry(
-                    LineString.fromLngLats(jam.points.map { Point.fromLngLat(it.longitude, it.latitude) }),
-                ).apply {
-                    addStringProperty(PROP_JAM_COLOR, jamColorHex(jam.level))
-                    addStringProperty(PROP_CATEGORY, RoadAlertCategory.TRAFFIC_JAM.name)
-                    addStringProperty(PROP_ID, jam.id)
                 }
             },
         ).toJson()
@@ -722,9 +784,16 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         private const val SOURCE_DEFLOCK_CAMERAS = "razor-deflock-cameras"
         private const val LAYER_DEFLOCK_CAMERAS = "razor-deflock-camera-markers"
         private const val DEFLOCK_ICON_ID = "razor-deflock-pin"
-        private const val PROP_CATEGORY = "category"
-        private const val PROP_JAM_COLOR = "color"
-        private const val PROP_ID = "id"
+        private const val TAG = "MapController"
+
+        // Layers that must stay above traffic jam lines. The jam layer is inserted below the first
+        // one present, so jam lines never cover alert pins.
+        private val JAM_BELOW_ANCHORS = listOf(
+            LAYER_SELECTED_CASING,
+            LAYER_ALTERNATIVE_CASING,
+            LAYER_ALERTS,
+            LAYER_DEFLOCK_CAMERAS,
+        )
 
         // Extra screen padding around a tap so pins and thick jam lines are easy to hit.
         private const val PIN_TAP_PADDING_DP = 8f

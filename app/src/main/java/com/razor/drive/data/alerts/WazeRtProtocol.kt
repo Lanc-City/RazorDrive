@@ -3,10 +3,12 @@ package com.razor.drive.data.alerts
 import com.razor.drive.model.AlertBounds
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
+import com.razor.drive.model.TrafficJam
 import java.io.ByteArrayOutputStream
 import java.math.BigDecimal
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
 
 /** Minimal protobuf wire-format writer for Waze app-server messages. */
@@ -134,15 +136,91 @@ internal data class RtSession(val id: Long, val secret: String)
 /** One error element sent by the Waze app servers. */
 internal data class RtError(val code: Int, val text: String)
 
+/** One live traffic road record from an `AddRoadInfo` line. */
+internal data class RtTrafficInfo(
+    val id: String,
+    val level: Int,
+    val speedMetersPerSecond: Double,
+    val street: String?,
+)
+
+/** The jam polyline from a `RoadInfoGeom` line. */
+internal data class RtTrafficGeometry(
+    val id: String,
+    val points: List<GeoPoint>,
+)
+
 /** Everything found in one response from the Waze app servers. */
 internal data class RtBatch(
     val alerts: List<RoadAlert> = emptyList(),
+    /** Waze app-server alert id for each alert in [alerts], keyed by the alert id used in the app. */
+    val alertNumericIds: Map<String, Long> = emptyMap(),
     val removedAlertIds: List<String> = emptyList(),
+    val trafficInfos: List<RtTrafficInfo> = emptyList(),
+    val trafficGeometries: List<RtTrafficGeometry> = emptyList(),
+    val removedTrafficIds: List<String> = emptyList(),
     val registered: Pair<String, String>? = null,
     val session: RtSession? = null,
     val loginErrorType: Int? = null,
     val errors: List<RtError> = emptyList(),
 )
+
+/**
+ * Keeps Waze realtime traffic road records and their geometry between batches. `AddRoadInfo` and
+ * `RoadInfoGeom` can arrive in any order or in separate responses, so a record becomes a drawable
+ * jam line once both its level and its polyline are known. `RmRoadInfo` drops the record.
+ */
+internal class RtTrafficStore {
+    private data class Entry(
+        val id: String,
+        val level: Int? = null,
+        val street: String? = null,
+        val points: List<GeoPoint> = emptyList(),
+    )
+
+    private val entries = ConcurrentHashMap<String, Entry>()
+
+    fun merge(batch: RtBatch) {
+        batch.removedTrafficIds.forEach { entries.remove(it) }
+        batch.trafficInfos.forEach { info ->
+            val existing = entries[info.id]
+            entries[info.id] = Entry(
+                id = info.id,
+                level = info.level,
+                street = info.street ?: existing?.street,
+                points = existing?.points.orEmpty(),
+            )
+        }
+        batch.trafficGeometries.forEach { geometry ->
+            val existing = entries[geometry.id]
+            entries[geometry.id] = Entry(
+                id = geometry.id,
+                level = existing?.level,
+                street = existing?.street,
+                points = geometry.points,
+            )
+        }
+    }
+
+    fun clear() {
+        entries.clear()
+    }
+
+    /** Jam lines with at least one point inside [bounds], ready for the map overlay. */
+    fun jamsIn(bounds: AlertBounds): List<TrafficJam> =
+        entries.values.mapNotNull { entry ->
+            val level = entry.level ?: return@mapNotNull null
+            if (entry.points.size < 2) return@mapNotNull null
+            if (entry.points.none { bounds.contains(it) }) return@mapNotNull null
+            TrafficJam(
+                id = "rtjam-${entry.id}",
+                level = level,
+                points = entry.points,
+                street = entry.street,
+                reportedAtMillis = null,
+            )
+        }
+}
 
 /** Builds the text and protobuf lines of the Waze app-server protocol. */
 internal object WazeRtMessages {
@@ -224,6 +302,9 @@ internal object WazeRtMessages {
     fun locationLine(position: GeoPoint): String =
         "Location,${plain(position.longitude)},${plain(position.latitude)}"
 
+    /** `ThumbsUp` command that confirms the alert with the Waze app-server id [alertId]. */
+    fun thumbsUpLine(alertId: Long): String = "ThumbsUp,$alertId"
+
     /** `MapDisplayed` command with the four corners, the center, and the map marker of [bounds]. */
     fun mapDisplayedLine(bounds: AlertBounds): String {
         val corners = listOf(
@@ -270,8 +351,14 @@ internal object WazeRtParser {
 
     private const val FIELD_REPORT_DESCRIPTION = 3
     private const val FIELD_REPORT_PUBLISHED_SECONDS = 4
+    private const val FIELD_REPORT_REPORTER = 5
     private const val FIELD_REPORT_ADDRESS = 8
+
+    // Waze app-server schema: Element 2708 (AddAlertAction) -> RealtimeAlert.alert_reporting_info
+    // = 3 -> AlertReportingInfo.thumbs_up_count = 9.
+    private const val FIELD_REPORT_THUMBS_UP = 9
     private const val FIELD_ADDRESS_STREET = 2
+    private const val FIELD_ADDRESS_CITY = 3
     private const val FIELD_ALERT_WRAPPER = 1
 
     private const val FIELD_ERROR_CODE = 10101
@@ -287,13 +374,21 @@ internal object WazeRtParser {
     private const val FIELD_LOGIN_ERROR_TYPE = 2
 
     private const val REMOVE_ALERT_PREFIX = "RmAlert,"
+    private const val ADD_ROAD_INFO_PREFIX = "AddRoadInfo,"
+    private const val ROAD_INFO_GEOM_PREFIX = "RoadInfoGeom,"
+    private const val REMOVE_ROAD_INFO_PREFIX = "RmRoadInfo,"
+    private const val MAX_TRAFFIC_GEOMETRY_COORDS = 400
     private const val COORDINATE_SCALE = 1_000_000.0
     private const val MILLIS_PER_SECOND = 1000L
 
     /** Parses one response body. Bad bytes give an empty batch. */
     fun parse(data: ByteArray): RtBatch {
         val alerts = ArrayList<RoadAlert>()
+        val alertNumericIds = LinkedHashMap<String, Long>()
         val removedAlertIds = ArrayList<String>()
+        val trafficInfos = ArrayList<RtTrafficInfo>()
+        val trafficGeometries = ArrayList<RtTrafficGeometry>()
+        val removedTrafficIds = ArrayList<String>()
         var registered: Pair<String, String>? = null
         var session: RtSession? = null
         var loginErrorType: Int? = null
@@ -308,8 +403,19 @@ internal object WazeRtParser {
                 when (field.number) {
                     FIELD_OLD_COMMAND -> {
                         val command = field.text?.trim().orEmpty()
-                        if (command.startsWith(REMOVE_ALERT_PREFIX)) {
-                            removedAlertIds += command.removePrefix(REMOVE_ALERT_PREFIX).trim()
+                        when {
+                            command.startsWith(REMOVE_ALERT_PREFIX) -> {
+                                removedAlertIds += command.removePrefix(REMOVE_ALERT_PREFIX).trim()
+                            }
+                            command.startsWith(ADD_ROAD_INFO_PREFIX) -> {
+                                parseTrafficInfo(command)?.let { trafficInfos += it }
+                            }
+                            command.startsWith(ROAD_INFO_GEOM_PREFIX) -> {
+                                parseTrafficGeometry(command)?.let { trafficGeometries += it }
+                            }
+                            command.startsWith(REMOVE_ROAD_INFO_PREFIX) -> {
+                                parseRoadInfoId(command)?.let { removedTrafficIds += it }
+                            }
                         }
                     }
                     FIELD_ERROR -> {
@@ -344,14 +450,23 @@ internal object WazeRtParser {
                     FIELD_ALERT -> {
                         val wrapper = field.bytes?.let(ProtoReader::readFields).orEmpty()
                         val alertBytes = wrapper.firstOrNull { it.number == FIELD_ALERT_WRAPPER }?.bytes
-                        if (alertBytes != null) parseAlert(alertBytes)?.let { alerts += it }
+                        if (alertBytes != null) {
+                            parseAlert(alertBytes)?.let { parsed ->
+                                alerts += parsed.alert
+                                if (parsed.numericId > 0L) alertNumericIds[parsed.alert.id] = parsed.numericId
+                            }
+                        }
                     }
                 }
             }
         }
         return RtBatch(
             alerts = alerts,
+            alertNumericIds = alertNumericIds,
             removedAlertIds = removedAlertIds,
+            trafficInfos = trafficInfos,
+            trafficGeometries = trafficGeometries,
+            removedTrafficIds = removedTrafficIds,
             registered = registered,
             session = session,
             loginErrorType = if (session == null) loginErrorType else null,
@@ -359,7 +474,62 @@ internal object WazeRtParser {
         )
     }
 
-    private fun parseAlert(data: ByteArray): RoadAlert? {
+    /**
+     * Parses an `AddRoadInfo,<id>,<speed x10 m/s>,<type>,...` line. Waze types 0 and 1 are light
+     * traffic, 2 moderate, 3 heavy, and 4 stand-still; they map straight to jam levels 0 to 4.
+     */
+    private fun parseTrafficInfo(command: String): RtTrafficInfo? {
+        val parts = command.split(",")
+        if (parts.size < 4) return null
+        val id = parts[1].trim().takeIf { it.isNotEmpty() && it != "-1" } ?: return null
+        val type = parts[3].trim().toIntOrNull()?.takeIf { it in 0..5 } ?: return null
+        val speedMetersPerSecond = (parts[2].trim().toDoubleOrNull() ?: 0.0) / 10.0
+        return RtTrafficInfo(
+            id = id,
+            level = type,
+            speedMetersPerSecond = speedMetersPerSecond.coerceAtLeast(0.0),
+            street = parts.getOrNull(5)?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    /**
+     * Parses a `RoadInfoGeom,<id>,<coord count>,<lon>,<lat>,<delta lon>,<delta lat>,...` line.
+     * The first pair is absolute and each later pair is a delta from the point before it, in
+     * millionths of a degree. Consecutive duplicate points are dropped.
+     */
+    private fun parseTrafficGeometry(command: String): RtTrafficGeometry? {
+        val parts = command.split(",")
+        if (parts.size < 5) return null
+        val id = parts[1].trim().takeIf { it.isNotEmpty() && it != "-1" } ?: return null
+        val coordCount = parts[2].trim().toIntOrNull() ?: return null
+        if (coordCount < 4 || coordCount % 2 != 0 || coordCount > MAX_TRAFFIC_GEOMETRY_COORDS) return null
+        if (parts.size < 3 + coordCount) return null
+        var longitudeMicros = 0L
+        var latitudeMicros = 0L
+        val points = ArrayList<GeoPoint>(coordCount / 2)
+        var index = 3
+        repeat(coordCount / 2) {
+            val deltaLongitude = parts[index].trim().toLongOrNull() ?: return null
+            val deltaLatitude = parts[index + 1].trim().toLongOrNull() ?: return null
+            index += 2
+            longitudeMicros += deltaLongitude
+            latitudeMicros += deltaLatitude
+            val latitude = latitudeMicros / COORDINATE_SCALE
+            val longitude = longitudeMicros / COORDINATE_SCALE
+            if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return null
+            val point = GeoPoint(latitude = latitude, longitude = longitude)
+            if (points.lastOrNull() != point) points += point
+        }
+        if (points.size < 2) return null
+        return RtTrafficGeometry(id = id, points = points)
+    }
+
+    private fun parseRoadInfoId(command: String): String? =
+        command.split(",").getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() && it != "-1" }
+
+    private data class ParsedAlert(val alert: RoadAlert, val numericId: Long)
+
+    private fun parseAlert(data: ByteArray): ParsedAlert? {
         val fields = ProtoReader.readFields(data) ?: return null
         val info = fields.firstOrNull { it.number == FIELD_ALERT_INFO }?.bytes?.let(ProtoReader::readFields) ?: return null
         val typeId = info.firstOrNull { it.number == FIELD_INFO_TYPE }?.value?.toInt() ?: 0
@@ -377,16 +547,25 @@ internal object WazeRtParser {
         val address = report.firstOrNull { it.number == FIELD_REPORT_ADDRESS }?.bytes?.let(ProtoReader::readFields).orEmpty()
         val description = report.firstOrNull { it.number == FIELD_REPORT_DESCRIPTION }?.text?.trim()?.takeIf { it.isNotEmpty() }
         val roadName = address.firstOrNull { it.number == FIELD_ADDRESS_STREET }?.text?.trim()?.takeIf { it.isNotEmpty() }
+        val city = address.firstOrNull { it.number == FIELD_ADDRESS_CITY }?.text?.trim()?.takeIf { it.isNotEmpty() }
+        val reporter = report.firstOrNull { it.number == FIELD_REPORT_REPORTER }?.text?.trim()?.takeIf { it.isNotEmpty() }
         val publishedSeconds = report.firstOrNull { it.number == FIELD_REPORT_PUBLISHED_SECONDS }?.value ?: 0L
+        val thumbsUpCount = (
+            report.firstOrNull { it.number == FIELD_REPORT_THUMBS_UP }?.value?.toInt() ?: 0
+        ).coerceAtLeast(0)
         val uuid = fields.firstOrNull { it.number == FIELD_ALERT_UUID }?.text?.trim()?.takeIf { it.isNotEmpty() }
         val numericId = fields.firstOrNull { it.number == FIELD_ALERT_NUMERIC_ID }?.value ?: 0L
-        return RoadAlert(
+        val alert = RoadAlert(
             id = uuid ?: "rt$numericId",
             category = category,
             location = GeoPoint(latitude = latitude, longitude = longitude),
             roadName = roadName,
+            context = city?.takeIf { it != roadName },
             description = description,
+            reporter = reporter,
             reportedAtMillis = if (publishedSeconds > 0L) publishedSeconds * MILLIS_PER_SECOND else null,
+            thumbsUpCount = thumbsUpCount,
         )
+        return ParsedAlert(alert = alert, numericId = numericId)
     }
 }

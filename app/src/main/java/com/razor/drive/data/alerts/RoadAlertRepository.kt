@@ -19,14 +19,20 @@ interface RoadAlertRepository {
      */
     suspend fun refresh(center: GeoPoint, includeAlerts: Boolean, includeTraffic: Boolean): AlertFeed
 
+    /**
+     * Sends an anonymous thumbs-up for [alertId] to Waze. Returns true only when Waze accepts it.
+     * Reports that cannot be confirmed this way keep the default false result.
+     */
+    suspend fun thumbsUp(alertId: String): Boolean = false
+
     /** Drops the retained reports, anonymous session, and cached data. */
     fun clear()
 }
 
 /**
- * [RoadAlertRepository] backed by Waze live reports: driver reports from Waze app servers and the
- * live-map feed for closures and traffic jam lines. Reports stay in memory for 45 minutes. The
- * caller controls when and how often [refresh] runs.
+ * [RoadAlertRepository] backed by Waze live reports: driver reports and traffic jam lines from
+ * Waze app servers plus the live-map feed for closures and extra jam lines. Reports stay in
+ * memory for 45 minutes. The caller controls when and how often [refresh] runs.
  */
 class WazeRoadAlertRepository(
     private val driverReports: DriverReportSource,
@@ -46,17 +52,18 @@ class WazeRoadAlertRepository(
             val mergedJams = LinkedHashMap<String, TrafficJam>()
             var anySuccess = false
 
-            if (includeAlerts) {
-                val reports = try {
-                    driverReports.fetchReports(bounds)
+            if (includeAlerts || includeTraffic) {
+                val live = try {
+                    driverReports.fetchAlertsAndTraffic(bounds)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
                     null
                 }
-                if (reports != null) {
+                if (live != null) {
                     anySuccess = true
-                    reports.forEach { mergedAlerts[it.id] = it }
+                    if (includeAlerts) live.alerts.forEach { mergedAlerts[it.id] = it }
+                    if (includeTraffic) live.jams.forEach { mergedJams.putIfAbsent(it.id, it) }
                 }
             }
             if (includeAlerts || includeTraffic) {
@@ -69,7 +76,18 @@ class WazeRoadAlertRepository(
                 }
                 if (feedResult != null) {
                     anySuccess = true
-                    if (includeAlerts) feedResult.alerts.forEach { mergedAlerts.putIfAbsent(it.id, it) }
+                    if (includeAlerts) {
+                        feedResult.alerts.forEach { feedAlert ->
+                            val known = mergedAlerts[feedAlert.id]
+                            mergedAlerts[feedAlert.id] = if (known == null) {
+                                feedAlert
+                            } else if (known.thumbsUpCount == 0 && feedAlert.thumbsUpCount > 0) {
+                                known.copy(thumbsUpCount = feedAlert.thumbsUpCount)
+                            } else {
+                                known
+                            }
+                        }
+                    }
                     if (includeTraffic) feedResult.jams.forEach { mergedJams.putIfAbsent(it.id, it) }
                 }
             }
@@ -83,6 +101,8 @@ class WazeRoadAlertRepository(
             }
             retention.ingest(fetched, clock())
         }
+
+    override suspend fun thumbsUp(alertId: String): Boolean = driverReports.thumbsUp(alertId)
 
     override fun clear() {
         generation.incrementAndGet()

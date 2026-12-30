@@ -7,6 +7,10 @@ import com.razor.drive.model.DeFlockCamera
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.model.TrafficJam
+import org.maplibre.geojson.Feature
+import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.LineString
+import org.maplibre.geojson.Point
 
 /**
  * Everything the map needs to draw live road reports.
@@ -14,12 +18,18 @@ import com.razor.drive.model.TrafficJam
  * @property alerts Reports drawn as category pins, already filtered by the alert switches.
  * @property trafficJams Traffic jam lines, already filtered by the alert switches.
  * @property cameras DeFlock license plate reader pins, already filtered by the DeFlock switch.
+ * @property liveWazeReportsEnabled True while the live Waze reports toggle is on. Off hides pins
+ *   and jam lines at once.
+ * @property trafficJamsEnabled True while the "Traffic jams" toggle is on. Off hides jam lines at
+ *   once without waiting for the next poll.
  */
 @Immutable
 data class AlertOverlayState(
     val alerts: List<RoadAlert>,
     val trafficJams: List<TrafficJam>,
     val cameras: List<DeFlockCamera> = emptyList(),
+    val liveWazeReportsEnabled: Boolean = true,
+    val trafficJamsEnabled: Boolean = true,
 )
 
 /** Marker categories drawn as pins. Traffic jams are drawn as colored lines instead. */
@@ -76,3 +86,36 @@ fun deFlockPinIconRes(): Int = R.drawable.ic_deflock_camera
 
 /** Line color of a traffic jam with [level] from 0 (light) to 5 (stopped), as "#RRGGBB". */
 fun jamColorHex(level: Int): String = String.format("#%06X", 0xFFFFFF and jamColorArgb(level))
+
+/** GeoJSON property keys shared by the alert overlay features and layers. */
+internal const val PROP_CATEGORY = "category"
+internal const val PROP_ID = "id"
+internal const val PROP_JAM_COLOR = "color"
+
+/** True when this jam has at least two valid points and can be drawn as a LineString. */
+internal fun TrafficJam.isDrawableOnMap(): Boolean =
+    points.size >= 2 && points.all { point ->
+        point.latitude in -90.0..90.0 && point.longitude in -180.0..180.0
+    }
+
+/** Number of jam lines that [trafficJamFeatureCollection] draws for [jams]. */
+internal fun trafficJamLineCount(jams: List<TrafficJam>): Int = jams.count { it.isDrawableOnMap() }
+
+/**
+ * Builds a GeoJSON FeatureCollection with one LineString feature per drawable jam in [jams].
+ *
+ * Coordinates use [longitude, latitude] order, as GeoJSON requires. Each feature carries its id,
+ * category, and the line color for its severity level so the line layer can color it by data.
+ */
+internal fun trafficJamFeatureCollection(jams: List<TrafficJam>): String =
+    FeatureCollection.fromFeatures(
+        jams.filter { it.isDrawableOnMap() }.map { jam ->
+            Feature.fromGeometry(
+                LineString.fromLngLats(jam.points.map { Point.fromLngLat(it.longitude, it.latitude) }),
+            ).apply {
+                addStringProperty(PROP_JAM_COLOR, jamColorHex(jam.level))
+                addStringProperty(PROP_CATEGORY, RoadAlertCategory.TRAFFIC_JAM.name)
+                addStringProperty(PROP_ID, jam.id)
+            }
+        },
+    ).toJson()

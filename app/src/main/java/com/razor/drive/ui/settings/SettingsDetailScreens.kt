@@ -56,7 +56,7 @@ fun AppearanceSettingsScreen(
     }
 }
 
-/** Map sub-screen: map style, 3D buildings, and the speed limit warning switch. */
+/** Map sub-screen: map style, map view mode, Auto zoom, 3D buildings, and the speed limit warning switch. */
 @Composable
 fun MapSettingsScreen(
     onNavigateUp: () -> Unit,
@@ -83,6 +83,25 @@ fun MapSettingsScreen(
                         onSelect = viewModel::setMapStyle,
                     )
                 }
+                SettingsDivider()
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text(
+                        text = stringResource(R.string.map_view),
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    )
+                    MapViewModeSelector(
+                        selected = settings.mapViewMode,
+                        onSelect = viewModel::setMapViewMode,
+                    )
+                }
+                SettingsDivider()
+                SettingsSwitchRow(
+                    title = stringResource(R.string.auto_zoom),
+                    summary = stringResource(R.string.auto_zoom_summary),
+                    checked = settings.autoZoom,
+                    onCheckedChange = viewModel::setAutoZoom,
+                )
                 SettingsDivider()
                 SettingsSwitchRow(
                     title = stringResource(R.string.buildings_3d),

@@ -21,8 +21,18 @@ class WazeRoadAlertRepositoryTest {
     private val feed = FakeAlertFeedSource()
     private val repository = WazeRoadAlertRepository(driverReports, feed) { now }
 
-    private fun alert(id: String, category: RoadAlertCategory, reportedAtMillis: Long? = null) =
-        RoadAlert(id = id, category = category, location = center, reportedAtMillis = reportedAtMillis)
+    private fun alert(
+        id: String,
+        category: RoadAlertCategory,
+        reportedAtMillis: Long? = null,
+        thumbsUpCount: Int = 0,
+    ) = RoadAlert(
+        id = id,
+        category = category,
+        location = center,
+        reportedAtMillis = reportedAtMillis,
+        thumbsUpCount = thumbsUpCount,
+    )
 
     private fun jam(id: String) =
         TrafficJam(id = id, level = 2, points = listOf(center, GeoPoint(37.78, -122.41)))
@@ -31,7 +41,10 @@ class WazeRoadAlertRepositoryTest {
     fun refresh_mergesDriverReportsFeedAlertsAndJamsAroundCenter() = runTest {
         driverReports.reports = listOf(alert("driver-1", RoadAlertCategory.POLICE), alert("shared", RoadAlertCategory.CRASH))
         feed.feed = AlertFeed(
-            alerts = listOf(alert("shared", RoadAlertCategory.HAZARD), alert("feed-1", RoadAlertCategory.CLOSURE)),
+            alerts = listOf(
+                alert("shared", RoadAlertCategory.HAZARD, thumbsUpCount = 14),
+                alert("feed-1", RoadAlertCategory.CLOSURE, thumbsUpCount = 3),
+            ),
             jams = listOf(jam("jam-1")),
         )
 
@@ -39,6 +52,12 @@ class WazeRoadAlertRepositoryTest {
 
         assertEquals(listOf("driver-1", "shared", "feed-1"), result.alerts.map { it.id })
         assertEquals(RoadAlertCategory.CRASH, result.alerts.first { it.id == "shared" }.category)
+        assertEquals(
+            "the feed thumbs-up count fills in for the same driver report",
+            14,
+            result.alerts.first { it.id == "shared" }.thumbsUpCount,
+        )
+        assertEquals(3, result.alerts.first { it.id == "feed-1" }.thumbsUpCount)
         assertEquals(listOf("jam-1"), result.jams.map { it.id })
         val expectedBounds = AlertBounds.around(center, WazeRoadAlertRepository.QUERY_RADIUS_METERS)
         assertEquals(expectedBounds, driverReports.requestedBounds.single())
@@ -65,15 +84,29 @@ class WazeRoadAlertRepositoryTest {
     }
 
     @Test
-    fun refresh_trafficOnly_skipsDriverReportsAndAsksFeedForTrafficOnly() = runTest {
+    fun refresh_trafficOnly_usesDriverTrafficWithoutAlertsAndAsksFeedForTrafficOnly() = runTest {
+        driverReports.reports = listOf(alert("driver-1", RoadAlertCategory.POLICE))
+        driverReports.jams = listOf(jam("rtjam-1"))
         feed.feed = AlertFeed(alerts = listOf(alert("feed-1", RoadAlertCategory.CLOSURE)), jams = listOf(jam("jam-1")))
 
         val result = repository.refresh(center, includeAlerts = false, includeTraffic = true)
 
-        assertTrue(driverReports.centers.isEmpty())
+        assertEquals(1, driverReports.centers.size)
         assertEquals(listOf(false to true), feed.requests)
-        assertTrue(result.alerts.isEmpty())
-        assertEquals(listOf("jam-1"), result.jams.map { it.id })
+        assertTrue("driver alerts are left out when alerts are off", result.alerts.isEmpty())
+        assertEquals(listOf("rtjam-1", "jam-1"), result.jams.map { it.id })
+    }
+
+    @Test
+    fun refresh_usesDriverTrafficJamsWhenFeedIsUnavailable() = runTest {
+        driverReports.reports = listOf(alert("driver-1", RoadAlertCategory.POLICE))
+        driverReports.jams = listOf(jam("rtjam-1"))
+        feed.error = IllegalStateException("HTTP 403")
+
+        val result = repository.refresh(center, includeAlerts = true, includeTraffic = true)
+
+        assertEquals(listOf("driver-1"), result.alerts.map { it.id })
+        assertEquals(listOf("rtjam-1"), result.jams.map { it.id })
     }
 
     @Test
@@ -97,6 +130,17 @@ class WazeRoadAlertRepositoryTest {
         val result = repository.refresh(center, includeAlerts = true, includeTraffic = false)
 
         assertTrue(result.alerts.isEmpty())
+    }
+
+    @Test
+    fun thumbsUp_delegatesToDriverReportsAndReportsAcceptance() = runTest {
+        driverReports.thumbsUpAccepted = true
+        assertTrue(repository.thumbsUp("driver-1"))
+        assertEquals(listOf("driver-1"), driverReports.thumbsUpIds)
+
+        driverReports.thumbsUpAccepted = false
+        assertFalse(repository.thumbsUp("feed-only"))
+        assertEquals(listOf("driver-1", "feed-only"), driverReports.thumbsUpIds)
     }
 
     @Test
@@ -129,17 +173,31 @@ class WazeRoadAlertRepositoryTest {
 
     private class FakeDriverReportSource : DriverReportSource {
         var reports: List<RoadAlert>? = null
+        var jams: List<TrafficJam>? = null
         var error: Exception? = null
+        var thumbsUpAccepted: Boolean = false
+        val thumbsUpIds = mutableListOf<String>()
         val requestedBounds = mutableListOf<AlertBounds>()
         val centers = mutableListOf<GeoPoint>()
         var clearCount: Int = 0
             private set
 
-        override suspend fun fetchReports(bounds: AlertBounds): List<RoadAlert>? {
+        override suspend fun fetchReports(bounds: AlertBounds): List<RoadAlert>? =
+            fetchAlertsAndTraffic(bounds)?.alerts
+
+        override suspend fun fetchAlertsAndTraffic(bounds: AlertBounds): AlertFeed? {
             requestedBounds += bounds
             centers += bounds.center
             error?.let { throw it }
-            return reports
+            val alerts = reports
+            val jamLines = jams
+            if (alerts == null && jamLines == null) return null
+            return AlertFeed(alerts = alerts.orEmpty(), jams = jamLines.orEmpty())
+        }
+
+        override suspend fun thumbsUp(alertId: String): Boolean {
+            thumbsUpIds += alertId
+            return thumbsUpAccepted
         }
 
         override fun clear() {

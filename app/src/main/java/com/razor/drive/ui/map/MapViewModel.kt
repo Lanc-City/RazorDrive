@@ -22,6 +22,7 @@ import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.model.TrafficJam
 import com.razor.drive.model.UserLocation
 import com.razor.drive.model.distanceMiles
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -53,8 +54,14 @@ data class MapUiState(
     val alerts: List<RoadAlert> = emptyList(),
     /** Live traffic jam lines that pass the alert switches. */
     val trafficJams: List<TrafficJam> = emptyList(),
-    /** Live report picked on the map for the details card, or null when no card is open. */
+    /** Live report picked on the map for the full details card, or null when none is open. */
     val selectedAlert: AlertDetails? = null,
+    /** Compact alert that popped while driving, or null when none is shown. */
+    val passiveAlert: AlertDetails? = null,
+    /** Ids of alerts the driver confirmed with the thumbs-up pill and Waze accepted. */
+    val confirmedAlertIds: Set<String> = emptySet(),
+    /** Ids of alerts with a thumbs-up request in flight. */
+    val thumbsUpPendingIds: Set<String> = emptySet(),
     /** DeFlock cameras around the driver, ready to draw as pins; empty while the switch is off. */
     val deFlockCameras: List<DeFlockCamera> = emptyList(),
     /** DeFlock camera picked on the map for the details card, or null when no card is open. */
@@ -103,6 +110,9 @@ class MapViewModel(
     private val navigationActive = MutableStateFlow(false)
     private val alertFeed = MutableStateFlow(AlertFeed.EMPTY)
     private val selectedAlertTap = MutableStateFlow<AlertTap?>(null)
+    private val passiveAlertId = MutableStateFlow<String?>(null)
+    private val confirmedAlertCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private val thumbsUpPendingIds = MutableStateFlow<Set<String>>(emptySet())
     private val alertWake = Channel<Unit>(Channel.CONFLATED)
     private val deFlockCameras = MutableStateFlow<List<DeFlockCamera>>(emptyList())
     private val selectedCameraId = MutableStateFlow<String?>(null)
@@ -170,12 +180,22 @@ class MapViewModel(
         )
     }
 
-    /** Settings, filtered reports, and the report picked on the map resolved against them. */
+    /** Settings, filtered reports, and the picked and passive reports resolved against them. */
     private val selectionState: Flow<AlertSelectionState> = combine(
         settingsAndAlerts,
         selectedAlertTap,
-    ) { (settings, feed), tap ->
-        AlertSelectionState(settings = settings, feed = feed, selected = tap?.resolveIn(feed))
+        passiveAlertId,
+        confirmedAlertCounts,
+        thumbsUpPendingIds,
+    ) { (settings, feed), tap, passiveId, confirmedCounts, pendingIds ->
+        AlertSelectionState(
+            settings = settings,
+            feed = feed,
+            selected = tap?.resolveIn(feed)?.withThumbsUp(confirmedCounts),
+            passive = passiveId?.let { id -> AlertTap(id, null).resolveIn(feed) }?.withThumbsUp(confirmedCounts),
+            confirmedAlertIds = confirmedCounts.keys,
+            thumbsUpPendingIds = pendingIds,
+        )
     }
 
     /** DeFlock cameras filtered by the DeFlock switch, and the picked camera resolved against them. */
@@ -218,6 +238,9 @@ class MapViewModel(
             alerts = alertSelection.feed.alerts,
             trafficJams = alertSelection.feed.jams,
             selectedAlert = alertSelection.selected,
+            passiveAlert = alertSelection.passive,
+            confirmedAlertIds = alertSelection.confirmedAlertIds,
+            thumbsUpPendingIds = alertSelection.thumbsUpPendingIds,
             deFlockCameras = selection.cameraSelection.cameras,
             selectedCamera = selection.cameraSelection.selected,
             speedLimitMph = limit,
@@ -284,10 +307,11 @@ class MapViewModel(
         navigationActive.value = active
     }
 
-    /** Opens the details card for the live report the user tapped, or updates it to another report. */
+    /** Opens the full details card for the live report the user tapped, or updates it to another report. */
     fun onAlertTapped(tap: AlertTap) {
         selectedAlertTap.value = tap
         selectedCameraId.value = null
+        passiveAlertId.value = null
     }
 
     /** Closes the live report details card. */
@@ -295,10 +319,42 @@ class MapViewModel(
         selectedAlertTap.value = null
     }
 
+    /**
+     * Sends an anonymous thumbs-up for [alertId] to Waze. The count goes up by one only after
+     * Waze accepts it. A failed send leaves the count unchanged so the driver can try again, and
+     * an accepted alert is never sent a second time.
+     */
+    fun onAlertThumbsUp(alertId: String) {
+        if (alertId.isBlank()) return
+        if (alertId in confirmedAlertCounts.value || alertId in thumbsUpPendingIds.value) return
+        val baselineCount = alertFeed.value.alerts.firstOrNull { it.id == alertId }?.thumbsUpCount ?: 0
+        thumbsUpPendingIds.update { ids -> ids + alertId }
+        viewModelScope.launch {
+            val accepted = try {
+                alertRepository.thumbsUp(alertId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            } finally {
+                thumbsUpPendingIds.update { ids -> ids - alertId }
+            }
+            if (accepted) {
+                confirmedAlertCounts.update { counts -> counts + (alertId to baselineCount) }
+            }
+        }
+    }
+
+    /** Closes the compact alert that popped while driving. */
+    fun onPassiveAlertDismissed() {
+        passiveAlertId.value = null
+    }
+
     /** Opens the details card for the DeFlock camera the user tapped, and closes any report card. */
     fun onCameraTapped(cameraId: String) {
         selectedCameraId.value = cameraId
         selectedAlertTap.value = null
+        passiveAlertId.value = null
     }
 
     /** Closes the DeFlock camera details card. */
@@ -335,6 +391,10 @@ class MapViewModel(
         alertDistance = prefs.alertDistance
         // Close the card when its category is switched off, so the switch does not reopen it later.
         selectedAlertTap.update { tap -> tap?.takeIf { it.category == null || it.category in prefs.alertCategories } }
+        passiveAlertId.update { id ->
+            val category = id?.let { AlertTap(it, null).resolveIn(alertFeed.value)?.category }
+            id.takeIf { category != null && category in prefs.alertCategories }
+        }
         if (prefs.alertCategories.isEmpty()) {
             // Master switch or every category is off: stop requests and drop all reports at once.
             alertJob?.cancel()
@@ -427,9 +487,17 @@ class MapViewModel(
                         val includeTraffic = RoadAlertCategory.TRAFFIC_JAM in categories
                         val feed = alertRepository.refresh(center, includeAlerts, includeTraffic)
                         if (alertCategories.isEmpty()) break
-                        alertFeed.value = feed
-                        // Close the card when the selected report is no longer in the feed.
-                        selectedAlertTap.update { tap -> tap?.takeIf { it.resolveIn(feed) != null } }
+                        // Keep the last jam lines while the traffic switch is off, so turning it
+                        // back on shows them at once instead of waiting for the next poll.
+                        val nextFeed = if (!includeTraffic && feed.jams.isEmpty()) {
+                            feed.copy(jams = alertFeed.value.jams)
+                        } else {
+                            feed
+                        }
+                        alertFeed.value = nextFeed
+                        // Close cards for reports that are no longer in the feed.
+                        selectedAlertTap.update { tap -> tap?.takeIf { it.resolveIn(nextFeed) != null } }
+                        passiveAlertId.update { id -> id?.takeIf { AlertTap(it, null).resolveIn(nextFeed) != null } }
                         evaluateAlertProximity()
                         lastFetchAtMillis = nowMillis()
                         lastAnchor = center
@@ -489,10 +557,11 @@ class MapViewModel(
      * of enabled categories count. Traffic jam lines are drawn on the map but never announced.
      */
     private fun evaluateAlertProximity() {
-        if (!alertVoiceEnabled) return
         val categories = alertCategories
         if (categories.isEmpty()) return
         val position = location.value.userLocation?.coordinate ?: return
+        val driving = isDriving()
+        if (!alertVoiceEnabled && !driving) return
         val alerts = alertFeed.value.alerts.filter {
             it.category in categories && it.category != RoadAlertCategory.TRAFFIC_JAM
         }
@@ -504,7 +573,19 @@ class MapViewModel(
             locationOf = RoadAlert::location,
             nowMillis = nowMillis(),
         ) ?: return
-        alertVoice.announceRoadAlert(alert.category)
+        if (alertVoiceEnabled) alertVoice.announceRoadAlert(alert.category)
+        // While driving or navigating, the same approach also shows a compact card that stays out
+        // of the way. A tapped report being inspected takes precedence over a passive pop-up.
+        if (driving && selectedAlertTap.value == null && selectedCameraId.value == null) {
+            passiveAlertId.value = alert.id
+        }
+    }
+
+    /** True while navigating or moving at the driving speed used for passive alert cards. */
+    private fun isDriving(): Boolean {
+        if (navigationActive.value) return true
+        val speedMph = location.value.userLocation?.speedMph ?: location.value.driveState.speedMph
+        return speedMph >= PASSIVE_ALERT_MIN_SPEED_MPH
     }
 
     private data class LocationSnapshot(
@@ -516,6 +597,9 @@ class MapViewModel(
         val settings: AppSettings,
         val feed: AlertFeed,
         val selected: AlertDetails?,
+        val passive: AlertDetails?,
+        val confirmedAlertIds: Set<String>,
+        val thumbsUpPendingIds: Set<String>,
     )
 
     private data class CameraSelectionState(
@@ -543,5 +627,12 @@ class MapViewModel(
         const val ALERT_REQUERY_DISTANCE_METERS = 2_500.0
         const val CAMERA_POLL_INTERVAL_MILLIS = 15_000L
         const val SPEED_LIMIT_POLL_INTERVAL_MILLIS = 15_000L
+        const val PASSIVE_ALERT_MIN_SPEED_MPH = 10f
     }
+}
+
+private fun AlertDetails.withThumbsUp(confirmedCounts: Map<String, Int>): AlertDetails {
+    val baseline = confirmedCounts[id] ?: return this
+    val confirmedCount = baseline + 1
+    return if (thumbsUpCount >= confirmedCount) this else copy(thumbsUpCount = confirmedCount)
 }

@@ -5,6 +5,7 @@ import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.TrafficJam
 import java.util.Locale
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Tolerant parser for the Waze live-map feed JSON (`alerts` and `jams`). Never throws on bad input. */
@@ -38,13 +39,23 @@ object WazeFeedParser {
             val id = uuid.ifEmpty {
                 "waze-${type.lowercase(Locale.US)}-${location.latitude}-${location.longitude}"
             }
+            val street = item.optText("street")
+            val city = item.optText("city")
+            val crossStreet = item.optText("crossStreet").ifEmpty { item.optText("near") }
+            val roadName = street.ifEmpty { city }
+            val context = crossStreet.takeIf { it.isNotEmpty() && it != roadName }
+                ?: city.takeIf { street.isNotEmpty() && it.isNotEmpty() && it != street }
+            val reporter = item.optText("reportedBy").ifEmpty { item.optText("reportBy") }
             alerts += RoadAlert(
                 id = id,
                 category = category,
                 location = location,
-                roadName = item.optText("street").ifEmpty { item.optText("city") }.ifEmpty { null },
+                roadName = roadName.ifEmpty { null },
+                context = context,
                 description = item.optText("reportDescription").ifEmpty { item.optText("description") }.ifEmpty { null },
+                reporter = reporter.ifEmpty { null },
                 reportedAtMillis = item.optLongOrNull("pubMillis"),
+                thumbsUpCount = (item.optDoubleOrNull("nThumbsUp")?.toInt() ?: 0).coerceAtLeast(0),
             )
         }
         return alerts.distinctBy { it.id }
@@ -55,16 +66,10 @@ object WazeFeedParser {
         val jams = ArrayList<TrafficJam>(array.length())
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
-            val line = item.optJSONArray("line") ?: continue
-            val points = ArrayList<GeoPoint>(line.length())
-            for (pointIndex in 0 until line.length()) {
-                val point = line.optJSONObject(pointIndex) ?: continue
-                val longitude = point.optDoubleOrNull("x") ?: point.optDoubleOrNull("lon") ?: point.optDoubleOrNull("longitude")
-                val latitude = point.optDoubleOrNull("y") ?: point.optDoubleOrNull("lat") ?: point.optDoubleOrNull("latitude")
-                validPoint(latitude, longitude)?.let { points += it }
-            }
-            if (points.size < 2) continue
-            val level = (item.optDoubleOrNull("level")?.toInt() ?: 0).coerceIn(0, 5)
+            val points = parseJamPoints(item) ?: continue
+            val level = (
+                item.optDoubleOrNull("level") ?: item.optDoubleOrNull("severity") ?: 0.0
+            ).toInt().coerceIn(0, 5)
             val uuid = item.optText("uuid").ifEmpty { item.optText("id") }
             val first = points.first()
             val id = uuid.ifEmpty { "waze-jam-$index-${first.latitude}-${first.longitude}" }
@@ -77,6 +82,49 @@ object WazeFeedParser {
             )
         }
         return jams.distinctBy { it.id }
+    }
+
+    /**
+     * Reads jam line points from `line`, `polyline`, `path`, or `points`, or from `segments` where
+     * each segment is a point array or an object with one of those path keys. Point objects use
+     * x/y or lon/lat, and point arrays use [longitude, latitude]. Returns null with fewer than two
+     * points.
+     */
+    private fun parseJamPoints(item: JSONObject): List<GeoPoint>? {
+        for (key in JAM_PATH_KEYS) {
+            val array = item.optJSONArray(key) ?: continue
+            val points = ArrayList<GeoPoint>()
+            collectJamPoints(array, points)
+            if (points.size >= 2) return points
+        }
+        val segments = item.optJSONArray("segments") ?: return null
+        val points = ArrayList<GeoPoint>()
+        for (index in 0 until segments.length()) {
+            val segment = segments.optJSONObject(index)
+            if (segment != null) {
+                for (key in JAM_PATH_KEYS) {
+                    segment.optJSONArray(key)?.let { collectJamPoints(it, points) }
+                }
+            } else {
+                segments.optJSONArray(index)?.let { collectJamPoints(it, points) }
+            }
+        }
+        return points.takeIf { it.size >= 2 }
+    }
+
+    /** Adds points from [array] in order, skipping bad points and consecutive duplicates. */
+    private fun collectJamPoints(array: JSONArray, out: MutableList<GeoPoint>) {
+        for (index in 0 until array.length()) {
+            val point = when (val element = array.opt(index)) {
+                is JSONObject -> parseLocation(element)
+                is JSONArray -> validPoint(
+                    latitude = element.optDoubleOrNull(1),
+                    longitude = element.optDoubleOrNull(0),
+                )
+                else -> null
+            } ?: continue
+            if (out.lastOrNull() != point) out += point
+        }
     }
 
     private fun parseLocation(item: JSONObject): GeoPoint? {
@@ -103,6 +151,12 @@ object WazeFeedParser {
     private fun JSONObject.optDoubleOrNull(key: String): Double? =
         if (!has(key) || isNull(key)) null else optDouble(key, Double.NaN).takeIf { it.isFinite() }
 
+    private fun JSONArray.optDoubleOrNull(index: Int): Double? =
+        if (index < 0 || index >= length() || isNull(index)) null
+        else optDouble(index, Double.NaN).takeIf { it.isFinite() }
+
     private fun JSONObject.optLongOrNull(key: String): Long? =
         optDoubleOrNull(key)?.toLong()?.takeIf { it > 0L }
+
+    private val JAM_PATH_KEYS = listOf("line", "polyline", "path", "points")
 }

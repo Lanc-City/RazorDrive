@@ -25,8 +25,14 @@ data class AlertDetails(
     /** Pin location, or the first point of a jam line. */
     val location: GeoPoint,
     val roadName: String? = null,
+    /** Optional cross-street, neighborhood, or landmark context from the source. */
+    val context: String? = null,
     val description: String? = null,
+    /** Name of the driver who reported the alert, or null when the source gives none. */
+    val reporter: String? = null,
     val reportedAtMillis: Long? = null,
+    /** Thumbs-up votes on the report, or 0 when the source gives none. */
+    val thumbsUpCount: Int = 0,
     /** Jam level from 0 (light) to 5 (stopped), or null for pin reports. */
     val jamLevel: Int? = null,
     /** Points along a jam line; empty for pin reports. */
@@ -78,13 +84,46 @@ fun formatReportAge(reportedAtMillis: Long, nowMillis: Long): String {
     }
 }
 
+/**
+ * Formats the report timestamp with optional reporter attribution, for example
+ * `27 min ago by usa_yvpoibml`, `27 min ago`, or `Reported by usa_yvpoibml`. Returns null when
+ * both the time and the reporter are missing.
+ */
+fun formatReportAttribution(reportedAtMillis: Long?, reporter: String?, nowMillis: Long): String? {
+    val ageText = reportedAtMillis?.let { reportedAt -> formatReportAge(reportedAt, nowMillis) }
+    val reporterName = reporter?.trim()?.takeIf { it.isNotEmpty() }
+    return when {
+        ageText != null && reporterName != null -> "$ageText by $reporterName"
+        ageText != null -> ageText
+        reporterName != null -> "Reported by $reporterName"
+        else -> null
+    }
+}
+
+/**
+ * Road name and optional cross-street or landmark context on one line, for example
+ * `SR-74 · Carlisle Ave Near West Manchester`. The description is used as context when the
+ * source gives no cross-street or neighborhood. Returns null when there is no location text.
+ */
+fun AlertDetails.contextLine(): String? {
+    val road = roadName?.trim()?.takeIf { it.isNotEmpty() }
+    val cross = context?.trim()?.takeIf { it.isNotEmpty() && it != road }
+    val fallback = description?.trim()?.takeIf { it.isNotEmpty() && it != road && it != cross }
+    return listOfNotNull(road, cross ?: fallback)
+        .joinToString(" · ")
+        .takeIf { it.isNotEmpty() }
+}
+
 private fun RoadAlert.toDetails(): AlertDetails = AlertDetails(
     id = id,
     category = category,
     location = location,
     roadName = roadName,
+    context = context,
     description = description,
+    reporter = reporter,
     reportedAtMillis = reportedAtMillis,
+    thumbsUpCount = thumbsUpCount,
 )
 
 private fun TrafficJam.toDetails(): AlertDetails? {

@@ -6,6 +6,7 @@ import com.razor.drive.data.SettingsRepository
 import com.razor.drive.model.AppSettings
 import com.razor.drive.model.AlertDistance
 import com.razor.drive.model.MapStyle
+import com.razor.drive.model.MapViewMode
 import com.razor.drive.model.ThemeMode
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +39,14 @@ class SettingsViewModel(
 
     fun setMapStyle(style: MapStyle) {
         viewModelScope.launch { settingsRepository.setMapStyle(style) }
+    }
+
+    fun setMapViewMode(mode: MapViewMode) {
+        viewModelScope.launch { settingsRepository.setMapViewMode(mode) }
+    }
+
+    fun setAutoZoom(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoZoom(enabled) }
     }
 
     fun setBuildings3D(enabled: Boolean) {

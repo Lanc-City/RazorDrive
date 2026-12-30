@@ -106,6 +106,12 @@
     <string name="map_style_google_description">Dark teal map with a Google-style palette</string>
     <string name="map_style_night">Night</string>
     <string name="map_style_night_description">Deep dark map for night driving</string>
+    <string name="map_view">Map view</string>
+    <string name="map_view_3d">3D</string>
+    <string name="map_view_auto">Auto</string>
+    <string name="map_view_2d">2D</string>
+    <string name="auto_zoom">Auto zoom</string>
+    <string name="auto_zoom_summary">Change the map zoom with your driving speed</string>
     <string name="buildings_3d">3D buildings</string>
     <string name="buildings_3d_summary">Show buildings as 3D shapes on the map</string>
     <string name="speed_limit_warning">Speed limit warning</string>
@@ -113,7 +119,7 @@
     <string name="state_on">On</string>
     <string name="state_off">Off</string>
     <string name="settings_summary_appearance">%1$s theme · Dynamic color %2$s</string>
-    <string name="settings_summary_map">%1$s map · 3D %2$s · Speed limit warning %3$s</string>
+    <string name="settings_summary_map">%1$s map · %2$s view · Auto zoom %3$s · 3D buildings %4$s · Speed limit warning %5$s</string>
     <string name="settings_summary_alerts_on">On · %1$d of %2$d categories</string>
     <string name="settings_summary_alerts_off">Off · No Waze requests are sent</string>
     <string name="settings_summary_cameras">%1$s · Voice alerts %2$s · %3$s</string>
@@ -164,6 +170,8 @@
     <string name="alert_distance_away">%1$s away</string>
     <string name="alert_details_dismiss">Close alert</string>
     <string name="alert_details_confirm">Got it</string>
+    <string name="alert_details_thumbs_up">Thumbs up: %1$d</string>
+    <string name="alert_details_thumbs_up_active">Thumbs up selected: %1$d</string>
     <string name="camera_deflock_title">License plate reader</string>
     <string name="camera_deflock_subtitle">DeFlock camera</string>
     <string name="camera_deflock_note">DeFlock license plate reader from OpenStreetMap</string>
