@@ -1,5 +1,9 @@
 package com.razor.drive.ui.map
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -61,6 +65,8 @@ import com.razor.drive.model.PlaceShortcut
 import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.ui.navigation.NavigationInstructionBanner
 import com.razor.drive.ui.navigation.NavigationTripBar
+import com.razor.drive.ui.search.PLACE_DETAILS_COLLAPSED_HEIGHT
+import com.razor.drive.ui.search.PlaceDetailsSheet
 import com.razor.drive.ui.search.ROUTE_PREVIEW_SHEET_COMPACT_HEIGHT
 import com.razor.drive.ui.search.ROUTE_PREVIEW_SHEET_HEIGHT
 import com.razor.drive.ui.search.RoutePreviewSheet
@@ -71,6 +77,9 @@ import com.razor.drive.ui.search.SheetContentColor
 import com.razor.drive.ui.search.WhereToSheet
 import com.razor.drive.ui.search.formatDuration
 import com.razor.drive.ui.search.formatMetersAsMiles
+import com.razor.drive.ui.search.placeGeoUri
+import com.razor.drive.ui.search.placeShareText
+import com.razor.drive.ui.search.placeWebMapUrl
 import java.util.Date
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -136,6 +145,7 @@ fun MapScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val searchState by searchViewModel.uiState.collectAsStateWithLifecycle()
+    val placeDetailsState by searchViewModel.placeDetails.collectAsStateWithLifecycle()
     val routeState by searchViewModel.routeState.collectAsStateWithLifecycle()
     val navigationState by searchViewModel.navigationState.collectAsStateWithLifecycle()
     val savedPlaces by savedPlacesViewModel.savedPlaces.collectAsStateWithLifecycle()
@@ -152,6 +162,12 @@ fun MapScreen(
     // "Where to?" sheet. It ends when the preview is closed or guidance starts.
     val previewActive = !isNavigating &&
         routeState !is RouteUiState.None &&
+        !searchState.isPanelVisible
+    // True while the place details sheet is open, before routes are requested or after the route
+    // preview is closed. The destination pin stays on the map in this step.
+    val placeDetailsActive = !isNavigating &&
+        placeDetailsState != null &&
+        routeState is RouteUiState.None &&
         !searchState.isPanelVisible
     // Height of the preview sheet content above the navigation bar.
     val previewSheetHeight = if (routeState is RouteUiState.Ready) {
@@ -184,6 +200,11 @@ fun MapScreen(
         badgeTextColor = colorScheme.onPrimary.toArgb(),
         alternativeBadgeColor = colorScheme.surfaceContainerHighest.toArgb(),
         alternativeBadgeTextColor = colorScheme.onSurface.toArgb(),
+        // Fixed traffic colors stay readable on every map style and in light or dark themes.
+        moderateTrafficColor = 0xFFF2B134.toInt(),
+        slowTrafficColor = 0xFFF07A1A.toInt(),
+        heavyTrafficColor = 0xFFD9362B.toInt(),
+        stoppedTrafficColor = 0xFFB31722.toInt(),
     )
     val puckPalette = LocationPuckPalette(
         dotColor = colorScheme.primary.toArgb(),
@@ -201,13 +222,24 @@ fun MapScreen(
     // While navigating, the puck marks the position, so the route start dot is left out to keep a
     // single dot on the map, and the route bubbles are left out too. The preview shows both, with a
     // bubble on every route option.
+    // While navigating, the active route line is trimmed at the same forward-only snapped
+    // progress that drives the puck and the banner, so passed road is no longer highlighted.
+    // While off-route that old line no longer leads where the driver is, so it is hidden until
+    // the reroute puts the new route on the map.
     val routeOverlay = visiblePreview?.let { preview ->
         RouteOverlayState(
             preview = preview,
             palette = routePalette,
             showOrigin = !isNavigating,
             showBadges = !isNavigating,
+            trimFromMeters = if (isNavigating) navigation?.traveledMeters else null,
+            showSelectedRoute = navigation?.isOffRoute != true,
         )
+    }
+    val placePin = if (placeDetailsActive) {
+        placeDetailsState?.place?.let { place -> PlacePinState(place = place, palette = routePalette) }
+    } else {
+        null
     }
     val locationPuck = uiState.userLocation?.let { location ->
         LocationPuckState(location = location, palette = puckPalette)
@@ -247,8 +279,9 @@ fun MapScreen(
     var shortcutTarget by remember { mutableStateOf<PlaceShortcut?>(null) }
     var focusSignal by remember { mutableStateOf(0) }
     var sheetExpanded by remember { mutableStateOf(false) }
-    // True while the speed HUD and alert cards are not hidden by an active search or open sheet.
-    val hudVisible = !searchState.isFieldFocused && !sheetExpanded
+    // True while the speed HUD and alert cards are not hidden by an active search, open sheet, or
+    // the place details sheet.
+    val hudVisible = !searchState.isFieldFocused && !sheetExpanded && !placeDetailsActive
     // The full tapped-alert card and its map spotlight show near the top while inspecting. They
     // stay away from the route preview, where the sheet already owns the screen.
     val showTappedAlert = selectedAlert != null && !previewActive && (isNavigating || hudVisible)
@@ -262,8 +295,12 @@ fun MapScreen(
     val density = LocalDensity.current
     val bottomBarInset = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
     val peekContentHeight = SHEET_PEEK_CONTENT_HEIGHT
-    // The sheet is out of the way during navigation and while the route preview sheet is shown.
-    val sheetPeekHeight = if (isNavigating || previewActive) 0.dp else peekContentHeight + bottomBarInset
+    // The sheet is out of the way during navigation, route preview, and place details.
+    val sheetPeekHeight = if (isNavigating || previewActive || placeDetailsActive) {
+        0.dp
+    } else {
+        peekContentHeight + bottomBarInset
+    }
 
     fun hideSearchInput() {
         focusManager.clearFocus()
@@ -288,25 +325,13 @@ fun MapScreen(
         hideSearchInput()
         searchViewModel.onQueryChange("")
         searchViewModel.onPlaceSelected(place)
+        sheetExpanded = false
         scope.launch { sheetState.partialExpand() }
     }
 
     fun resetSearch() {
         searchViewModel.onQueryChange("")
         collapseSheet()
-    }
-
-    fun goToPlace(place: PlaceResult) {
-        val target = shortcutTarget
-        if (target != null) {
-            savedPlacesViewModel.onShortcutChanged(target, place)
-            shortcutTarget = null
-        }
-        savedPlacesViewModel.onPlaceChosen(place)
-        hideSearchInput()
-        searchViewModel.onQueryChange("")
-        searchViewModel.onGoToPlace(place)
-        scope.launch { sheetState.partialExpand() }
     }
 
     fun chooseShortcut(shortcut: PlaceShortcut) {
@@ -338,15 +363,18 @@ fun MapScreen(
             }
     }
 
-    // Back closes the route preview, resets an active search, or collapses the open sheet, instead
-    // of leaving the map screen.
+    // Back closes the place details sheet or route preview, resets an active search, or collapses
+    // the open sheet, instead of leaving the map screen. During guidance Back is consumed without
+    // ending the trip, so only the End button or choosing a new destination leaves navigation.
     BackHandler(
-        enabled = !isNavigating &&
-            (previewActive || sheetExpanded || searchState.isFieldFocused || shortcutTarget != null),
+        enabled = isNavigating || previewActive || placeDetailsActive || sheetExpanded ||
+            searchState.isFieldFocused || shortcutTarget != null,
     ) {
         when {
+            isNavigating -> Unit
             searchState.isFieldFocused -> resetSearch()
             previewActive -> searchViewModel.onRoutePreviewDismissed()
+            placeDetailsActive -> searchViewModel.onPlaceDetailsDismissed()
             else -> collapseSheet()
         }
     }
@@ -360,7 +388,7 @@ fun MapScreen(
         sheetContentColor = SheetContentColor,
         sheetDragHandle = null,
         sheetContent = {
-            if (!isNavigating && !previewActive) {
+            if (!isNavigating && !previewActive && !placeDetailsActive) {
                 WhereToSheet(
                     searchState = searchState,
                     savedPlaces = savedPlaces,
@@ -373,7 +401,6 @@ fun MapScreen(
                         if (focused) scope.launch { sheetState.expand() }
                     },
                     onPlaceClick = ::selectPlace,
-                    onGoClick = ::goToPlace,
                     onBackClick = ::resetSearch,
                     onShortcutClick = ::chooseShortcut,
                     onCancelShortcut = ::collapseSheet,
@@ -390,7 +417,9 @@ fun MapScreen(
                 driveState = uiState.driveState,
                 recenterRequest = uiState.recenterRequest,
                 routeOverlay = routeOverlay,
+                placePin = placePin,
                 offRoute = navigation?.isOffRoute == true,
+                routeTraveledMeters = navigation?.takeIf { !it.isOffRoute }?.traveledMeters,
                 locationPuck = locationPuck,
                 alertOverlay = alertOverlay,
                 spotlightLocation = tappedAlert?.location,
@@ -425,11 +454,14 @@ fun MapScreen(
                             .padding(start = 16.dp, end = 16.dp, top = 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
+                        // While off-route and rerouting, the previous route's step is locked out
+                        // (null), so the banner only shows the rerouting message and a neutral icon.
                         NavigationInstructionBanner(
                             instruction = navigation.step?.instruction
                                 ?: stringResource(R.string.navigation_follow_route),
                             icon = navigation.step?.icon ?: ManeuverIcon.STRAIGHT,
                             distanceMeters = navigation.distanceToStepMeters,
+                            isRerouting = navigation.isOffRoute,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         // A tapped alert opens the full card below the banner. A passive pop-up
@@ -537,12 +569,20 @@ fun MapScreen(
                             },
                         )
                     }
-                    // The route preview puts a back button at the top-left, like Waze, to close the
-                    // preview and return to the "Where to?" sheet.
-                    if (previewActive) {
+                    // The place details sheet and route preview put a back button at the top-left,
+                    // like Waze. Back from the preview returns to the place details sheet.
+                    if (previewActive || placeDetailsActive) {
                         MapActionButton(
-                            onClick = searchViewModel::onRoutePreviewDismissed,
-                            contentDescription = stringResource(R.string.route_close),
+                            onClick = {
+                                if (previewActive) {
+                                    searchViewModel.onRoutePreviewDismissed()
+                                } else {
+                                    searchViewModel.onPlaceDetailsDismissed()
+                                }
+                            },
+                            contentDescription = stringResource(
+                                if (previewActive) R.string.route_close else R.string.place_close,
+                            ),
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(start = 16.dp, top = 12.dp),
@@ -574,7 +614,11 @@ fun MapScreen(
                     // and clear of the Recenter button and the sheet edge. Cards stack above it.
                     // The speed cluster fades out while the search bar is focused (keyboard open)
                     // or the sheet is expanded.
-                    val hudBottom = (if (previewActive) previewSheetHeight else peekContentHeight) + 12.dp
+                    val hudBottom = when {
+                        previewActive -> previewSheetHeight
+                        placeDetailsActive -> PLACE_DETAILS_COLLAPSED_HEIGHT
+                        else -> peekContentHeight
+                    } + 12.dp
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -628,14 +672,14 @@ fun MapScreen(
                         }
                     }
                 }
-                // Route preview sheet: dark bottom panel with the route summary, route options,
-                // the "Avoid highways" toggle, and "Go now". It starts at the screen bottom and
-                // keeps its buttons above the navigation bar.
+                // Route preview sheet: dark bottom panel with the selected route summary, the
+                // "Avoid" options pill, and "Go now". It starts at the screen bottom and keeps its
+                // buttons above the navigation bar.
                 if (previewActive) {
                     RoutePreviewSheet(
                         state = routeState,
                         onSelectRoute = searchViewModel::onRouteSelected,
-                        onAvoidHighwaysChanged = searchViewModel::onAvoidHighwaysChanged,
+                        onPreferencesChanged = searchViewModel::onRoutePreferencesChanged,
                         onRetry = searchViewModel::onRouteRetry,
                         onStart = searchViewModel::onStartNavigation,
                         modifier = Modifier
@@ -644,7 +688,64 @@ fun MapScreen(
                             .height(previewSheetHeight + bottomBarInset),
                     )
                 }
+                // Place details sheet (step 1): destination details, actions, expandable hours,
+                // and the pinned "View routes" button. It floats over the map above the sheet.
+                if (placeDetailsActive) {
+                    val details = placeDetailsState ?: return@Box
+                    val place = details.place
+                    PlaceDetailsSheet(
+                        place = place,
+                        isSaved = savedPlaces.isSaved(place.id),
+                        isLoadingDetails = details.isLoadingDetails,
+                        onSaveClick = { savedPlacesViewModel.onSavedToggled(place) },
+                        onCallClick = { openDialer(context, place.phone) },
+                        onShareClick = { sharePlace(context, place) },
+                        onMoreClick = { openInMaps(context, place) },
+                        onViewRoutesClick = searchViewModel::onViewRoutes,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
+        }
+    }
+}
+
+/** Opens the dialer with [phone] filled in. Does nothing when no dialer can handle the intent. */
+private fun openDialer(context: Context, phone: String) {
+    val number = phone.trim()
+    if (number.isEmpty()) return
+    val intent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null))
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        // No dialer on this device: keep the sheet open without crashing.
+    }
+}
+
+/** Shares the place name, address, and map link through the system share sheet. */
+private fun sharePlace(context: Context, place: PlaceResult) {
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, placeShareText(place))
+    }
+    try {
+        context.startActivity(Intent.createChooser(send, context.getString(R.string.place_share)))
+    } catch (_: ActivityNotFoundException) {
+        // No app can receive shared text: keep the sheet open without crashing.
+    }
+}
+
+/** Opens the place in another maps app through a geo URI, or its web map link as a fallback. */
+private fun openInMaps(context: Context, place: PlaceResult) {
+    val geo = Intent(Intent.ACTION_VIEW, Uri.parse(placeGeoUri(place)))
+    try {
+        context.startActivity(geo)
+    } catch (_: ActivityNotFoundException) {
+        val web = Intent(Intent.ACTION_VIEW, Uri.parse(placeWebMapUrl(place)))
+        try {
+            context.startActivity(web)
+        } catch (_: ActivityNotFoundException) {
+            // No maps app and no browser: keep the sheet open without crashing.
         }
     }
 }

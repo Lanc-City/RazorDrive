@@ -11,8 +11,12 @@ import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.TrafficFlow
 import com.razor.drive.model.TrafficJam
 import com.razor.drive.model.destinationPoint
+import com.razor.drive.model.slowTrafficSegments
+import com.razor.drive.model.trimmedRouteGeometry
+import java.util.Locale
 import kotlin.math.roundToInt
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
@@ -41,8 +45,10 @@ import org.maplibre.geojson.Polygon
  * route overlay (jam lines stay below the route lines), and the location puck stays above everything.
  *
  * In the route preview the selected route is drawn thick in the route color and the other routes
- * are drawn thin and quiet. Each route carries a duration and distance bubble, and a tap on an
- * alternative route line or bubble reports that route through [onRouteTapped] so it can be selected.
+ * are drawn thin and quiet. Corridor traffic samples with slower-than-free flow are drawn on top
+ * of the route line in amber, orange, red, or dark red, so slow stretches stand out from free
+ * flow. Each route carries a duration callout, and a tap on an alternative route line or callout
+ * reports that route through [onRouteTapped] so it can be selected.
  */
 class MapController(private val map: MapLibreMap, private val context: Context) {
 
@@ -50,6 +56,7 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
     private var styleRequestId: Long = 0L
     private var buildings3D: Boolean = true
     private var routeOverlay: RouteOverlayState? = null
+    private var placePin: PlacePinState? = null
     private var alertOverlay: AlertOverlayState? = null
     private var locationPuck: LocationPuckState? = null
 
@@ -101,6 +108,7 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
                 applyBuildings3D(style, buildings3D)
                 renderRouteOverlay(style, routeOverlay)
                 renderAlertOverlay(style, alertOverlay)
+                renderPlacePin(style, placePin)
                 renderLocationPuck(style)
             },
         )
@@ -119,11 +127,38 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
     /**
      * Draws [overlay] above the base map layers, replacing the previous route overlay.
      * Pass null to clear it. The overlay is drawn again whenever the style reloads.
+     *
+     * While navigating, only [RouteOverlayState.trimFromMeters] moves as the driver progresses.
+     * That update rewrites the selected route sources in place, without removing and re-adding
+     * layers, so the route line never churns the overlay stack on each fix. Hiding the selected
+     * route while off-route ([RouteOverlayState.showSelectedRoute]) is a rare change and takes the
+     * normal full redraw.
      */
     fun setRouteOverlay(overlay: RouteOverlayState?) {
+        val previous = routeOverlay
         routeOverlay = overlay
         val style = loadedStyle ?: return
+        if (overlay != null && previous != null && stylesSameOverlay(previous, overlay) &&
+            style.getLayer(LAYER_SELECTED_LINE) != null
+        ) {
+            updateSelectedRouteSources(style, overlay)
+            return
+        }
         renderRouteOverlay(style, overlay)
+    }
+
+    /** True when [next] draws the same overlay as [previous] apart from the trim distance. */
+    private fun stylesSameOverlay(previous: RouteOverlayState, next: RouteOverlayState): Boolean =
+        previous.copy(trimFromMeters = next.trimFromMeters) == next
+
+    /**
+     * Draws the destination [pin] above the route overlay, or clears it when null. Shown while the
+     * place details sheet is open; the pin is drawn again whenever the style reloads.
+     */
+    fun setPlacePin(pin: PlacePinState?) {
+        placePin = pin
+        val style = loadedStyle ?: return
+        renderPlacePin(style, pin)
     }
 
     /**
@@ -221,9 +256,33 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         removeRouteOverlay(style)
         badgeImageIds.clear()
         if (overlay != null) addRouteOverlay(style, overlay)
-        // Route layers were just added on top; bring the alerts and the location puck back above them.
+        // Route layers were just added on top; bring alerts, the place pin, and the puck back above.
         raiseAlertLayers(style)
+        renderPlacePin(style, placePin)
         raisePuck(style)
+    }
+
+    /** Removes and redraws the destination pin above the current route overlay. */
+    private fun renderPlacePin(style: Style, pin: PlacePinState?) {
+        if (style.getLayer(LAYER_PLACE_PIN) != null) style.removeLayer(LAYER_PLACE_PIN)
+        if (style.getSource(SOURCE_PLACE_PIN) != null) style.removeSource(SOURCE_PLACE_PIN)
+        if (pin == null) return
+        val coordinate = pin.place.coordinate
+        style.addSource(
+            GeoJsonSource(SOURCE_PLACE_PIN, pointFeature(coordinate)),
+        )
+        val imageId = PlacePinRenderer.imageId(pin)
+        if (style.getImage(imageId) == null) {
+            style.addImage(imageId, PlacePinRenderer.createPin(context, pin), false)
+        }
+        style.addLayer(
+            SymbolLayer(LAYER_PLACE_PIN, SOURCE_PLACE_PIN).withProperties(
+                PropertyFactory.iconImage(imageId),
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            ),
+        )
     }
 
     private fun addRouteOverlay(style: Style, overlay: RouteOverlayState) {
@@ -231,10 +290,34 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         val palette = overlay.palette
         val selected = preview.selectedRoute
         val alternatives = preview.routes.filter { it.id != selected.id }
+        val trim = overlay.trimFromMeters ?: 0.0
+        val selectedGeometry = if (overlay.showSelectedRoute) {
+            trimmedRouteGeometry(selected, trim)
+        } else {
+            emptyList()
+        }
 
-        style.addSource(GeoJsonSource(SOURCE_SELECTED, linesFeatureCollection(listOf(selected))))
+        style.addSource(
+            GeoJsonSource(SOURCE_SELECTED, lineFeatureCollection(selected.id, selectedGeometry)),
+        )
         if (alternatives.isNotEmpty()) {
             style.addSource(GeoJsonSource(SOURCE_ALTERNATIVES, linesFeatureCollection(alternatives)))
+        }
+        val selectedTraffic = if (overlay.showSelectedRoute) {
+            trafficFeatureCollection(listOf(selected), palette, trim)
+        } else {
+            null
+        }
+        if (selectedTraffic != null) {
+            style.addSource(GeoJsonSource(SOURCE_SELECTED_TRAFFIC, selectedTraffic))
+        }
+        val alternativeTraffic = if (alternatives.isNotEmpty()) {
+            trafficFeatureCollection(alternatives, palette)
+        } else {
+            null
+        }
+        if (alternativeTraffic != null) {
+            style.addSource(GeoJsonSource(SOURCE_ALTERNATIVE_TRAFFIC, alternativeTraffic))
         }
         // The origin dot is left out while navigating, where the puck already marks the position.
         if (overlay.showOrigin) {
@@ -243,12 +326,19 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         style.addSource(GeoJsonSource(SOURCE_DESTINATION, pointFeature(preview.destination.coordinate)))
 
         // Draw alternatives first, then the selected route on top, then the endpoint markers.
+        // Slow traffic sits directly on its route line so free flow keeps the normal route color.
         if (alternatives.isNotEmpty()) {
             addLineLayer(style, LAYER_ALTERNATIVE_CASING, SOURCE_ALTERNATIVES, palette.casingColor, width = 8f, opacity = 0.85f)
             addLineLayer(style, LAYER_ALTERNATIVE_LINE, SOURCE_ALTERNATIVES, palette.alternativeRouteColor, width = 4.5f, opacity = 0.85f)
         }
+        if (alternativeTraffic != null) {
+            addTrafficLayer(style, LAYER_ALTERNATIVE_TRAFFIC, SOURCE_ALTERNATIVE_TRAFFIC, width = 4.2f, opacity = 0.9f)
+        }
         addLineLayer(style, LAYER_SELECTED_CASING, SOURCE_SELECTED, palette.casingColor, width = 12f, opacity = 0.95f)
         addLineLayer(style, LAYER_SELECTED_LINE, SOURCE_SELECTED, palette.selectedRouteColor, width = 7.5f, opacity = 1f)
+        if (selectedTraffic != null) {
+            addTrafficLayer(style, LAYER_SELECTED_TRAFFIC, SOURCE_SELECTED_TRAFFIC, width = 7.5f, opacity = 1f)
+        }
 
         style.addLayer(
             CircleLayer(LAYER_DESTINATION, SOURCE_DESTINATION).apply {
@@ -302,6 +392,62 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         style.addLayer(badgesLayer)
     }
 
+    /**
+     * Builds one GeoJSON line feature for every slow traffic stretch of [routes]. Each feature
+     * carries its stretch color, so one layer draws amber, orange, red, and dark red pieces.
+     * Returns null when no route has slow traffic to draw.
+     */
+    private fun trafficFeatureCollection(
+        routes: List<DrivingRoute>,
+        palette: RouteOverlayPalette,
+        fromGeometryMeters: Double = 0.0,
+    ): String? {
+        val features = routes.flatMap { route ->
+            slowTrafficSegments(route, fromGeometryMeters).map { segment ->
+                Feature.fromGeometry(
+                    LineString.fromLngLats(
+                        segment.points.map { point -> Point.fromLngLat(point.longitude, point.latitude) },
+                    ),
+                ).apply {
+                    addStringProperty(PROP_ROUTE_ID, route.id)
+                    addStringProperty(PROP_TRAFFIC_COLOR, trafficColorHex(segment.flow, palette))
+                }
+            }
+        }
+        if (features.isEmpty()) return null
+        return FeatureCollection.fromFeatures(features).toJson()
+    }
+
+    /** Draws slow traffic stretches with the flow color stored on each feature. */
+    private fun addTrafficLayer(
+        style: Style,
+        layerId: String,
+        sourceId: String,
+        width: Float,
+        opacity: Float,
+    ) {
+        val layer = LineLayer(layerId, sourceId)
+        layer.setProperties(
+            PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+            PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            PropertyFactory.lineColor(Expression.toColor(Expression.get(PROP_TRAFFIC_COLOR))),
+            PropertyFactory.lineWidth(width),
+            PropertyFactory.lineOpacity(opacity),
+        )
+        style.addLayer(layer)
+    }
+
+    private fun trafficColorHex(flow: TrafficFlow, palette: RouteOverlayPalette): String {
+        val color = when (flow) {
+            TrafficFlow.MODERATE -> palette.moderateTrafficColor
+            TrafficFlow.SLOW -> palette.slowTrafficColor
+            TrafficFlow.HEAVY -> palette.heavyTrafficColor
+            TrafficFlow.STOPPED -> palette.stoppedTrafficColor
+            TrafficFlow.FREE_FLOW, TrafficFlow.UNKNOWN -> palette.slowTrafficColor
+        }
+        return String.format(Locale.US, "#%06X", color and 0xFFFFFF)
+    }
+
     private fun addLineLayer(
         style: Style,
         layerId: String,
@@ -326,14 +472,52 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         ROUTE_SOURCES.forEach { sourceId -> if (style.getSource(sourceId) != null) style.removeSource(sourceId) }
     }
 
+    /**
+     * Rewrites the selected route line and its slow-traffic colors at the current trim distance.
+     * Only GeoJSON sources change; the route, alert, and puck layers are left untouched.
+     */
+    private fun updateSelectedRouteSources(style: Style, overlay: RouteOverlayState) {
+        val selected = overlay.preview.selectedRoute
+        val trim = overlay.trimFromMeters ?: 0.0
+        val geometry = if (overlay.showSelectedRoute) {
+            trimmedRouteGeometry(selected, trim)
+        } else {
+            emptyList()
+        }
+        style.getSourceAs<GeoJsonSource>(SOURCE_SELECTED)?.setGeoJson(
+            lineFeatureCollection(selected.id, geometry),
+        )
+        val trafficSource = style.getSourceAs<GeoJsonSource>(SOURCE_SELECTED_TRAFFIC)
+        if (trafficSource != null) {
+            val traffic = if (overlay.showSelectedRoute) {
+                trafficFeatureCollection(listOf(selected), overlay.palette, trim)
+            } else {
+                null
+            }
+            trafficSource.setGeoJson(traffic ?: EMPTY_COLLECTION)
+        }
+    }
+
     private fun linesFeatureCollection(routes: List<DrivingRoute>): String =
         FeatureCollection.fromFeatures(
-            routes.map { route ->
+            routes.mapNotNull { route ->
+                val points = route.geometry
+                if (points.size < 2) return@mapNotNull null
                 Feature.fromGeometry(
-                    LineString.fromLngLats(route.geometry.map { Point.fromLngLat(it.longitude, it.latitude) }),
+                    LineString.fromLngLats(points.map { Point.fromLngLat(it.longitude, it.latitude) }),
                 ).apply { addStringProperty(PROP_ROUTE_ID, route.id) }
             },
         ).toJson()
+
+    /** One route line feature for [geometry], or an empty collection when no line is left. */
+    private fun lineFeatureCollection(routeId: String, geometry: List<GeoPoint>): String {
+        if (geometry.size < 2) return EMPTY_COLLECTION
+        return FeatureCollection.fromFeature(
+            Feature.fromGeometry(
+                LineString.fromLngLats(geometry.map { Point.fromLngLat(it.longitude, it.latitude) }),
+            ).apply { addStringProperty(PROP_ROUTE_ID, routeId) },
+        ).toJson()
+    }
 
     private fun pointFeature(point: GeoPoint): String =
         FeatureCollection.fromFeature(
@@ -383,7 +567,12 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         if (routeOverlay == null) return null
         val padding = JAM_TAP_PADDING_DP * context.resources.displayMetrics.density
         val area = RectF(point.x - padding, point.y - padding, point.x + padding, point.y + padding)
-        val layerIds = listOf(LAYER_ROUTE_BADGES, LAYER_ALTERNATIVE_LINE, LAYER_ALTERNATIVE_CASING)
+        val layerIds = listOf(
+            LAYER_ROUTE_BADGES,
+            LAYER_ALTERNATIVE_TRAFFIC,
+            LAYER_ALTERNATIVE_LINE,
+            LAYER_ALTERNATIVE_CASING,
+        )
         for (layerId in layerIds) {
             val features = try {
                 map.queryRenderedFeatures(area, layerId)
@@ -716,7 +905,7 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
     private fun headingCollection(puck: LocationPuckState): String {
         val location = puck.location
         val heading = location.headingDegrees
-        if (heading == null || !location.showsHeading) return EMPTY_COLLECTION
+        if (heading == null || (!location.showsHeading && !puck.forceHeading)) return EMPTY_COLLECTION
         val center = location.coordinate
         val baseHeading = heading.toDouble()
         val ring = ArrayList<GeoPoint>(HEADING_ARC_STEPS + 3)
@@ -749,21 +938,30 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         private const val SOURCE_ORIGIN = "razor-route-origin"
         private const val SOURCE_DESTINATION = "razor-route-destination"
         private const val SOURCE_ROUTE_BADGES = "razor-route-badges"
+        private const val SOURCE_SELECTED_TRAFFIC = "razor-route-selected-traffic"
+        private const val SOURCE_ALTERNATIVE_TRAFFIC = "razor-route-alternative-traffic"
         private const val LAYER_ALTERNATIVE_CASING = "razor-route-alternative-casing"
         private const val LAYER_ALTERNATIVE_LINE = "razor-route-alternative-line"
+        private const val LAYER_ALTERNATIVE_TRAFFIC = "razor-route-alternative-traffic-line"
         private const val LAYER_SELECTED_CASING = "razor-route-selected-casing"
         private const val LAYER_SELECTED_LINE = "razor-route-selected-line"
+        private const val LAYER_SELECTED_TRAFFIC = "razor-route-selected-traffic-line"
         private const val LAYER_ORIGIN = "razor-route-origin-marker"
         private const val LAYER_DESTINATION = "razor-route-destination-marker"
         private const val LAYER_ROUTE_BADGES = "razor-route-badges-layer"
+        private const val SOURCE_PLACE_PIN = "razor-place-pin-source"
+        private const val LAYER_PLACE_PIN = "razor-place-pin-layer"
         private const val PROP_ROUTE_ID = "routeId"
         private const val PROP_BADGE_IMAGE = "badgeImage"
+        private const val PROP_TRAFFIC_COLOR = "trafficColor"
 
         private val ROUTE_LAYERS = listOf(
             LAYER_ALTERNATIVE_CASING,
             LAYER_ALTERNATIVE_LINE,
+            LAYER_ALTERNATIVE_TRAFFIC,
             LAYER_SELECTED_CASING,
             LAYER_SELECTED_LINE,
+            LAYER_SELECTED_TRAFFIC,
             LAYER_ORIGIN,
             LAYER_DESTINATION,
             LAYER_ROUTE_BADGES,
@@ -771,6 +969,8 @@ class MapController(private val map: MapLibreMap, private val context: Context) 
         private val ROUTE_SOURCES = listOf(
             SOURCE_ALTERNATIVES,
             SOURCE_SELECTED,
+            SOURCE_SELECTED_TRAFFIC,
+            SOURCE_ALTERNATIVE_TRAFFIC,
             SOURCE_ORIGIN,
             SOURCE_DESTINATION,
             SOURCE_ROUTE_BADGES,

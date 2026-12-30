@@ -12,6 +12,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -37,6 +38,9 @@ private val OVERVIEW_SIDE_PADDING = 36.dp
 private val OVERVIEW_TOP_PADDING = 104.dp
 private val OVERVIEW_BOTTOM_PADDING = 392.dp
 
+// Zoom used when centering the destination pin above the place details sheet.
+private const val PLACE_PIN_ZOOM = 15.5
+
 /**
  * Shows the full-screen MapLibre map and connects it to [CameraController] and [MapController].
  *
@@ -48,8 +52,13 @@ private val OVERVIEW_BOTTOM_PADDING = 392.dp
  * @param recenterRequest Increment this value to re-engage camera following.
  * @param routeOverlay Route preview to draw on the map, or null for none. Each new preview request id
  *   moves the camera once to fit all routes.
+ * @param placePin Destination pin for the selected place while its details sheet is open, or null
+ *   for none. When no route preview is shown, a new pin moves the camera once to center it.
  * @param offRoute True while active navigation is off the route. The puck then follows the real
  *   location fixes instead of snapping back to the old route line.
+ * @param routeTraveledMeters Forward-only progress along the active route from the navigation
+ *   tracker, in meters, or null when no route progress is available. The puck uses this same
+ *   value as the turn banner.
  * @param locationPuck User-location puck to draw above all map layers, or null for none.
  * @param alertOverlay Live road reports and the alert overlay switches, or null for none.
  * @param spotlightLocation Map position of the tapped alert to spotlight, or null for none.
@@ -72,7 +81,9 @@ fun MapCanvas(
     driveState: DriveState,
     recenterRequest: Int,
     routeOverlay: RouteOverlayState?,
+    placePin: PlacePinState? = null,
     offRoute: Boolean = false,
+    routeTraveledMeters: Double? = null,
     locationPuck: LocationPuckState?,
     alertOverlay: AlertOverlayState?,
     spotlightLocation: GeoPoint? = null,
@@ -155,6 +166,10 @@ fun MapCanvas(
         mapController?.setRouteOverlay(routeOverlay)
     }
 
+    LaunchedEffect(mapController, placePin) {
+        mapController?.setPlacePin(placePin)
+    }
+
     LaunchedEffect(mapController, locationPuck) {
         if (mapController == null) return@LaunchedEffect
         host.onLocationPuck(locationPuck)
@@ -171,14 +186,16 @@ fun MapCanvas(
 
     // The puck and camera follow the glided position and heading, so both are fed to the host
     // together. While navigation is active the selected route line guides the puck; while off the
-    // route the puck follows the real fixes instead of the old line.
-    LaunchedEffect(mapController, cameraAnimator, driveState, routeOverlay, offRoute) {
+    // route the puck follows the real fixes instead of the old line. The route progress comes from
+    // the navigation tracker, so the puck target and the turn banner use the same value.
+    LaunchedEffect(mapController, cameraAnimator, driveState, routeOverlay, offRoute, routeTraveledMeters) {
         if (mapController == null || cameraAnimator == null) return@LaunchedEffect
         val route = if (driveState.isNavigating) routeOverlay?.preview?.selectedRoute else null
         host.onDriveInputs(
             driveState = driveState,
             route = route,
             offRoute = offRoute && route != null,
+            routeTraveledMeters = if (driveState.isNavigating) routeTraveledMeters else null,
         )
     }
 
@@ -189,7 +206,18 @@ fun MapCanvas(
     }
 
     val overviewRequestId = routeOverlay?.preview?.requestId
+    val placePinId = placePin?.place?.id
     val navigating = driveState.isNavigating
+    // Center the selected place while its details sheet is open. A route preview owns the camera
+    // instead, so this runs again when the preview closes and the details sheet returns.
+    LaunchedEffect(mapController, cameraAnimator, placePinId, overviewRequestId, navigating) {
+        if (placePinId == null || overviewRequestId != null || navigating) return@LaunchedEffect
+        if (mapController == null || cameraAnimator == null) return@LaunchedEffect
+        val pin = placePin ?: return@LaunchedEffect
+        host.showOverview(
+            CameraPose(target = pin.place.coordinate, zoom = PLACE_PIN_ZOOM, tilt = 0.0, bearing = 0.0),
+        )
+    }
     LaunchedEffect(mapController, cameraAnimator, overviewRequestId, navigating) {
         if (overviewRequestId == null || navigating) return@LaunchedEffect
         val controller = mapController ?: return@LaunchedEffect
@@ -209,7 +237,8 @@ fun MapCanvas(
 
     AndroidView(
         factory = { host.mapView },
-        modifier = modifier,
+        // A size change (for example a rotation) recalculates the driving viewport padding.
+        modifier = modifier.onSizeChanged { host.onViewportChanged() },
     )
 }
 
@@ -268,9 +297,7 @@ private class MapHost(context: Context) {
         syncFollow()
     }
 
-    private val glideFrameCallback = Choreographer.FrameCallback { frameTimeNanos ->
-        onGlideFrame(frameTimeNanos)
-    }
+    private val glideFrameCallback = Choreographer.FrameCallback { _ -> onGlideFrame() }
 
     /**
      * Feeds the latest real location puck. A new fix continues the glide; a palette change only
@@ -295,14 +322,25 @@ private class MapHost(context: Context) {
         updateGlideLoop()
     }
 
-    /** Feeds the latest drive state, navigation flag, active route line, and off-route state. */
-    fun onDriveInputs(driveState: DriveState, route: DrivingRoute?, offRoute: Boolean = false) {
+    /**
+     * Feeds the latest drive state, navigation flag, active route line, off-route state, and
+     * forward-only route progress from the navigation tracker.
+     */
+    fun onDriveInputs(
+        driveState: DriveState,
+        route: DrivingRoute?,
+        offRoute: Boolean = false,
+        routeTraveledMeters: Double? = null,
+    ) {
         rawDriveState = driveState
         if (mapController == null || cameraAnimator == null) return
         if (offRoute) {
             glide.leaveRoute()
         } else {
             glide.setRoute(route)
+            if (route != null && routeTraveledMeters != null) {
+                glide.setRouteTraveled(routeTraveledMeters)
+            }
         }
         applyGlide(forcePuckRefresh = false)
         updateGlideLoop()
@@ -322,7 +360,12 @@ private class MapHost(context: Context) {
                 speedMph = frame.speedMph,
                 headingDegrees = frame.headingDegrees,
             )
-            val glidedPuck = puck.copy(location = glidedLocation)
+            // During guidance the heading arrow follows the route direction and stays visible even
+            // when the glide speed drops at a stop or between fixes.
+            val glidedPuck = puck.copy(
+                location = glidedLocation,
+                forceHeading = rawDriveState.isNavigating,
+            )
             if (forcePuckRefresh) {
                 controller.setLocationPuck(glidedPuck)
             } else {
@@ -336,6 +379,11 @@ private class MapHost(context: Context) {
         cameraController.onDriveState(cameraDriveState(rawDriveState, frame))
         animator.onDriveStateChanged()
         syncFollow()
+    }
+
+    /** The map view changed size; recalculate the driving viewport padding smoothly. */
+    fun onViewportChanged() {
+        cameraAnimator?.onViewportChanged()
     }
 
     /** Applies a map view mode change to the camera at once. */
@@ -411,12 +459,15 @@ private class MapHost(context: Context) {
         }
     }
 
-    private fun onGlideFrame(frameTimeNanos: Long) {
+    private fun onGlideFrame() {
         if (!gliding || released) {
             gliding = false
             return
         }
-        glide.advance(frameTimeNanos / NANOS_PER_SECOND)
+        // Use the same clock as onFix. With the vsync timestamp a fix that lands after this
+        // frame's vsync could move the glide clock forward, and the next frame would then apply
+        // zero time and freeze the puck for one frame.
+        glide.advance(nowSeconds())
         applyGlide(forcePuckRefresh = false)
         if (glide.isMoving) {
             choreographer.postFrameCallback(glideFrameCallback)

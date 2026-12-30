@@ -19,18 +19,24 @@ import com.razor.drive.data.network.JsonHttpClient
 import com.razor.drive.data.places.DataStoreSavedPlacesRepository
 import com.razor.drive.data.places.GoogleWebSearchService
 import com.razor.drive.data.places.NominatimPlaceSearchService
+import com.razor.drive.data.places.OsmPlaceDetailsRepository
 import com.razor.drive.data.places.PhotonPlaceSearchService
+import com.razor.drive.data.places.PlaceDetailsRepository
 import com.razor.drive.data.places.PlaceSearchRepository
 import com.razor.drive.data.places.SavedPlacesRepository
 import com.razor.drive.data.roads.OverpassSpeedLimitRepository
 import com.razor.drive.data.roads.OverpassSpeedLimitSource
 import com.razor.drive.data.roads.SpeedLimitRepository
+import com.razor.drive.data.routing.CorridorRoutingService
+import com.razor.drive.data.routing.GoogleTrafficRouteSource
 import com.razor.drive.data.routing.OsrmRoutingService
 import com.razor.drive.data.routing.RoutingService
+import com.razor.drive.data.routing.ValhallaRoutingService
 import com.razor.drive.data.voice.AlertVoice
 import com.razor.drive.data.voice.AndroidAlertVoice
 import com.razor.drive.data.voice.AndroidNavigationVoice
 import com.razor.drive.data.voice.NavigationVoice
+import kotlinx.coroutines.flow.first
 import org.maplibre.android.MapLibre
 
 /** App-wide dependencies, created once by [RazorDriveApplication]. */
@@ -50,7 +56,14 @@ class AppContainer(context: Context) {
         nominatim = NominatimPlaceSearchService(httpClient),
     )
 
-    val routingService: RoutingService = OsrmRoutingService(httpClient)
+    val placeDetailsRepository: PlaceDetailsRepository = OsmPlaceDetailsRepository(httpClient)
+
+    val routingService: RoutingService = CorridorRoutingService(
+        corridorSource = GoogleTrafficRouteSource(httpClient),
+        osrm = OsrmRoutingService(httpClient),
+        valhalla = ValhallaRoutingService(httpClient),
+        corridorAllowed = { !settingsRepository.settings.first().useWithoutGoogle },
+    )
 
     val roadAlertRepository: RoadAlertRepository = WazeRoadAlertRepository(
         driverReports = WazeDriverReports(),

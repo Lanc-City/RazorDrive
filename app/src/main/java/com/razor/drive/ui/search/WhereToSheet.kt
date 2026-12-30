@@ -1,10 +1,5 @@
 package com.razor.drive.ui.search
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -99,11 +94,10 @@ internal val SheetColorScheme = darkColorScheme(
  * button, a subtle progress/status indicator below the bar, and Home and Work quick-action pills.
  * Bottom navigation bar insets sit below the pills, so the resting content is never clipped.
  *
- * Active look (while the search field has focus and the keyboard is open): a top preview card for
- * the best match appears above the search bar, the bar shows a back arrow on the left and a clear
- * (X) button on the right, a loading status line sits below the bar, and a scrollable results list
- * fills the space above the keyboard. Every result row and the top match card have a "Go" button
- * that starts navigation immediately.
+ * Active look (while the search field has focus and the keyboard is open): the bar shows a back
+ * arrow on the left and a clear (X) button on the right, a loading status line sits below the bar,
+ * and a scrollable results list fills the space above the keyboard. Every result row opens the
+ * place details sheet when tapped.
  *
  * Pulling the sheet up while resting shows the recent destinations list. When [shortcutTarget] is
  * set, a banner asks the user to choose a place for Home or Work, and the next chosen place is saved.
@@ -115,8 +109,7 @@ internal val SheetColorScheme = darkColorScheme(
  * @param focusSignal Increment to move focus into the search field and show the keyboard.
  * @param onQueryChange Called on every search text change.
  * @param onFocusChanged Called when the search field gains or loses focus.
- * @param onPlaceClick Called when a result row or recent destination is tapped for a route preview.
- * @param onGoClick Called when a "Go" button is tapped to start navigation immediately.
+ * @param onPlaceClick Called when a result row or recent destination is tapped for place details.
  * @param onBackClick Called when the back arrow or the clear (X) button resets the search.
  * @param onShortcutClick Called when Home or Work is tapped.
  * @param onCancelShortcut Called when the shortcut banner is cancelled.
@@ -131,7 +124,6 @@ fun WhereToSheet(
     onQueryChange: (String) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
     onPlaceClick: (PlaceResult) -> Unit,
-    onGoClick: (PlaceResult) -> Unit,
     onBackClick: () -> Unit,
     onShortcutClick: (PlaceShortcut) -> Unit,
     onCancelShortcut: () -> Unit,
@@ -146,11 +138,6 @@ fun WhereToSheet(
         }
     }
     val searchActive = searchState.isFieldFocused
-    val places = (searchState.status as? SearchStatus.Results)
-        ?.places
-        ?.takeIf { searchState.isPanelVisible }
-        .orEmpty()
-    val topMatch = if (searchActive) places.firstOrNull() else null
     // Give the active search more room above the keyboard; keep the resting sheet lower.
     val heightFraction = if (searchActive) 0.96f else 0.88f
 
@@ -180,22 +167,6 @@ fun WhereToSheet(
                         .padding(bottom = 8.dp),
                 )
             }
-            val visibleTopMatch = topMatch
-            AnimatedVisibility(
-                visible = searchActive && visibleTopMatch != null,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
-            ) {
-                if (visibleTopMatch != null) {
-                    TopMatchCard(
-                        place = visibleTopMatch,
-                        onGoClick = { onGoClick(visibleTopMatch) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 10.dp),
-                    )
-                }
-            }
             SearchBarPill(
                 query = searchState.query,
                 active = searchActive,
@@ -215,7 +186,6 @@ fun WhereToSheet(
                 SearchResultsList(
                     state = searchState,
                     onPlaceClick = onPlaceClick,
-                    onGoClick = onGoClick,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),

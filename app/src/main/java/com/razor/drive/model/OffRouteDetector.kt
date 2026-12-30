@@ -11,9 +11,10 @@ data class OffRouteTuning(
     val offRouteDistanceFeet: Double = 50.0,
     /**
      * Consecutive fixes beyond [offRouteDistanceFeet] needed to confirm the driver is off-route.
-     * The default 1 confirms at once on the first good fix past the threshold.
+     * The default 2 ignores a single noisy fix just past the threshold while the heading still
+     * follows the road; the fast turn-miss and heading-divergence checks still confirm at once.
      */
-    val confirmFixes: Int = 1,
+    val confirmFixes: Int = 2,
     /**
      * Heading difference from the road the driver should follow, in degrees, that counts as
      * heading away on a fix. Applies while moving at least [minHeadingSpeedMph].
@@ -69,8 +70,10 @@ data class OffRouteTuning(
 /**
  * Decides when the driver has left the active route during navigation.
  *
- * The 50 ft distance rule is the fallback. On top of it, two fast checks confirm off-route on a
- * single good fix even while the fix is still closer than 50 ft to the old route line:
+ * The 50 ft distance rule is the fallback and needs [OffRouteTuning.confirmFixes] consecutive good
+ * fixes beyond it, so one noisy fix with an aligned heading does not freeze guidance. On top of it,
+ * two fast checks confirm off-route on a single good fix even while the fix is still closer than
+ * 50 ft to the old route line:
  * - Turn miss: the raw position has moved past the next turn point along the incoming road while
  *   the driver still heads along that incoming road, at least
  *   [OffRouteTuning.headingDivergenceDegrees] away from the road after the turn, at

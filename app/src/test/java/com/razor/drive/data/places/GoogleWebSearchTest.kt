@@ -139,6 +139,63 @@ class GoogleWebSearchTest {
     }
 
     @Test
+    fun parse_readsRatingCategoryAddressPhoneWebsiteAndHours() {
+        val places = GoogleWebSearchParser.parse(
+            reply(
+                detailedEntry(
+                    name = "Menasha Packaging",
+                    latitude = 39.9626,
+                    longitude = -76.7277,
+                ),
+            ),
+            GeoPoint(39.9626, -76.7277),
+        )
+
+        val place = places.single()
+        assertEquals("Menasha Packaging", place.name)
+        assertEquals("100 Industrial Road, York, PA 17401", place.fullAddress)
+        assertEquals("Manufacturer", place.categoryLabel)
+        assertEquals(4.4, place.rating!!, 1e-6)
+        assertEquals(87, place.reviewCount)
+        assertEquals("+1 717-555-0100", place.phone)
+        assertEquals("https://example.com", place.website)
+        assertTrue(place.distanceMiles!! < 0.1)
+        val hours = place.openingHours!!
+        assertEquals(7, hours.days.size)
+        assertEquals("Monday", hours.days.first().day)
+        assertEquals("8 AM – 5 PM", hours.days.first().hours)
+        assertEquals("Closed", hours.days.last().hours)
+        assertEquals(true, hours.openNow)
+        assertEquals("Open · Closes 5 PM", hours.statusText)
+    }
+
+    @Test
+    fun parse_ranksLocalResultsBeforeDistantOnes() {
+        val places = GoogleWebSearchParser.parse(
+            reply(
+                placeEntry(
+                    name = "Menasha Packaging Richmond",
+                    latitude = 39.8289,
+                    longitude = -84.8902,
+                    featureId = "0x1:0xfar",
+                ),
+                placeEntry(
+                    name = "Menasha Packaging York",
+                    latitude = 39.9626,
+                    longitude = -76.7277,
+                    featureId = "0x1:0xnear",
+                ),
+            ),
+            GeoPoint(39.9626, -76.7277),
+        )
+
+        assertEquals(
+            listOf("Menasha Packaging York", "Menasha Packaging Richmond"),
+            places.map { it.name },
+        )
+    }
+
+    @Test
     fun googleMapsSearchUrl_buildsKeyFreeMapSearchAroundBias() {
         val url = googleMapsSearchUrl(
             "https://www.google.com/search".toHttpUrl(),
@@ -186,6 +243,41 @@ class GoogleWebSearchTest {
         assertEquals("coffee", requested?.queryParameter("q"))
         assertEquals("map", requested?.queryParameter("tbm"))
         assertEquals("en-US,en;q=0.9", headers?.get("Accept-Language"))
+    }
+
+    @Test
+    fun search_ranksMatchingNamesBeforeTakingTheLimit() = runTest {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(
+                    reply(
+                        placeEntry(
+                            name = "Corner Diner",
+                            latitude = 37.7950,
+                            longitude = -122.4010,
+                            featureId = "0x1:0x1",
+                        ),
+                        placeEntry(
+                            name = "Blue Bottle Coffee",
+                            latitude = 37.7955,
+                            longitude = -122.4019,
+                            featureId = "0x1:0x2",
+                        ),
+                    ).toResponseBody("application/json".toMediaType()),
+                )
+                .build()
+        }.build()
+        val service = GoogleWebSearchService(
+            http = com.razor.drive.data.network.JsonHttpClient(client, StandardTestDispatcher(testScheduler)),
+        )
+
+        val places = service.search("blue", bias, limit = 1)
+
+        assertEquals(listOf("Blue Bottle Coffee"), places.map { it.name })
     }
 
     @Test
@@ -239,6 +331,39 @@ class GoogleWebSearchTest {
         if (name != null) details.put(11, name)
         details.put(13, JSONArray(categories))
         details.put(18, address)
+        val entry = JSONArray()
+        for (index in 0 until 15) entry.put(JSONObject.NULL)
+        entry.put(14, details)
+        return entry
+    }
+
+    private fun detailedEntry(
+        name: String,
+        latitude: Double,
+        longitude: Double,
+    ): JSONArray {
+        val details = JSONArray()
+        for (index in 0 until 204) details.put(JSONObject.NULL)
+        details.put(4, JSONArray().apply { for (i in 0 until 9) put(JSONObject.NULL); put(7, 4.4); put(8, 87) })
+        details.put(7, JSONArray().put("https://example.com"))
+        details.put(9, JSONArray().put(JSONObject.NULL).put(JSONObject.NULL).put(latitude).put(longitude))
+        details.put(10, "0x123:0x456")
+        details.put(11, name)
+        details.put(13, JSONArray().put("Manufacturer"))
+        details.put(18, "$name, 100 Industrial Road, York, PA 17401")
+        details.put(39, "100 Industrial Road, York, PA 17401")
+        details.put(178, JSONArray().put(JSONArray().put("+1 717-555-0100")))
+        val days = JSONArray()
+        val names = listOf("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+        names.forEachIndexed { index, day ->
+            val hoursArray = if (index < 6) JSONArray().put("8 AM – 5 PM") else JSONArray().put("Closed")
+            days.put(JSONArray().put(day).put(index).put("").put(JSONArray().put(hoursArray)))
+        }
+        val status = JSONArray()
+        for (index in 0 until 9) status.put(JSONObject.NULL)
+        status.put(4, JSONArray().put("Open · Closes 5 PM"))
+        status.put(8, JSONArray().put("Open"))
+        details.put(203, JSONArray().put(days).put(status))
         val entry = JSONArray()
         for (index in 0 until 15) entry.put(JSONObject.NULL)
         entry.put(14, details)

@@ -41,6 +41,67 @@ class PlaceSearchRepositoryTest {
     }
 
     @Test
+    fun providerResults_areRankedByDistanceFromTheUser() = runTest {
+        val far = testPlace("far", "Menasha Packaging Richmond").copy(distanceMiles = 450.0)
+        val near = testPlace("near", "Menasha Packaging York").copy(distanceMiles = 2.1)
+        val middle = testPlace("middle", "Menasha Packaging Harrisburg").copy(distanceMiles = 24.0)
+        val google = FakePlaceSearchService(SearchProvider.GOOGLE, results = listOf(far, middle, near))
+        val photon = FakePlaceSearchService(SearchProvider.PHOTON)
+        val nominatim = FakePlaceSearchService(SearchProvider.NOMINATIM)
+
+        val outcome = repository(google, photon, nominatim).search("menasha", bias, allowFallback = true)
+
+        val success = outcome as PlaceSearchOutcome.Success
+        assertEquals(listOf("near", "middle", "far"), success.places.map { it.id })
+    }
+
+    @Test
+    fun partialQuery_keepsOnlyResultsWhoseNameMatchesEveryTypedWord() = runTest {
+        val addressOnly = testPlace("address", "450 Hoke St F").copy(
+            subtitle = "450 Hoke St, State College, PA 16801",
+            fullAddress = "450 Hoke St, State College, PA 16801",
+            distanceMiles = 0.2,
+        )
+        val stateSuffix = testPlace("state", "Starlinx Fireplace PA").copy(
+            subtitle = "100 Benner Pike, State College, PA 16801",
+            fullAddress = "100 Benner Pike, State College, PA 16801",
+            distanceMiles = 0.4,
+        )
+        val fitness = testPlace("fitness", "PA Fitness").copy(
+            subtitle = "1300 W College Ave, State College, PA 16801",
+            fullAddress = "1300 W College Ave, State College, PA 16801",
+            distanceMiles = 2.4,
+        )
+        val google = FakePlaceSearchService(
+            SearchProvider.GOOGLE,
+            results = listOf(addressOnly, stateSuffix, fitness),
+        )
+        val photon = FakePlaceSearchService(SearchProvider.PHOTON)
+        val nominatim = FakePlaceSearchService(SearchProvider.NOMINATIM)
+        val repository = repository(google, photon, nominatim)
+
+        val short = repository.search("pa", bias, allowFallback = true) as PlaceSearchOutcome.Success
+        assertEquals("unrelated addresses and state codes are left out", listOf("fitness"), short.places.map { it.id })
+
+        val longer = repository.search("pa fit", bias, allowFallback = true) as PlaceSearchOutcome.Success
+        assertEquals(listOf("fitness"), longer.places.map { it.id })
+    }
+
+    @Test
+    fun partialQuery_prefersNearbyMatchesOverDistantPrefixes() = runTest {
+        val nearOtherWord = testPlace("near", "Planet Fitness").copy(distanceMiles = 0.3)
+        val farPrefix = testPlace("far", "Fitness Center").copy(distanceMiles = 8.0)
+        val google = FakePlaceSearchService(SearchProvider.GOOGLE, results = listOf(farPrefix, nearOtherWord))
+        val photon = FakePlaceSearchService(SearchProvider.PHOTON)
+        val nominatim = FakePlaceSearchService(SearchProvider.NOMINATIM)
+
+        val outcome = repository(google, photon, nominatim).search("fit", bias, allowFallback = true)
+
+        val success = outcome as PlaceSearchOutcome.Success
+        assertEquals(listOf("near", "far"), success.places.map { it.id })
+    }
+
+    @Test
     fun googleEmpty_usesPhotonWithFallbackMark() = runTest {
         val google = FakePlaceSearchService(SearchProvider.GOOGLE, results = emptyList())
         val photon = FakePlaceSearchService(SearchProvider.PHOTON, results = listOf(testPlace("p1")))

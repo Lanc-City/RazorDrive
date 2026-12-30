@@ -2,6 +2,7 @@ package com.razor.drive.ui.search
 
 import androidx.lifecycle.viewModelScope
 import com.razor.drive.FakeNavigationVoice
+import com.razor.drive.FakePlaceDetailsRepository
 import com.razor.drive.FakePlaceSearchService
 import com.razor.drive.FakeRoutingService
 import com.razor.drive.FakeSettingsRepository
@@ -10,6 +11,7 @@ import com.razor.drive.model.AppSettings
 import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.ManeuverIcon
+import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.RoutePreferences
 import com.razor.drive.model.RouteStep
 import com.razor.drive.model.UserLocation
@@ -52,6 +54,7 @@ class SearchViewModelTest {
     private val photon = FakePlaceSearchService(SearchProvider.PHOTON)
     private val nominatim = FakePlaceSearchService(SearchProvider.NOMINATIM)
     private val routing = FakeRoutingService()
+    private val details = FakePlaceDetailsRepository()
     private val voice = FakeNavigationVoice()
     private val now = 1_700_000_000_000L
     private lateinit var viewModel: SearchViewModel
@@ -63,6 +66,7 @@ class SearchViewModelTest {
             placeSearchRepository = PlaceSearchRepository(google, photon, nominatim),
             routingService = routing,
             settingsRepository = settings,
+            placeDetailsRepository = details,
             navigationVoice = voice,
             nowMillis = { now },
         )
@@ -91,8 +95,14 @@ class SearchViewModelTest {
     /** Loads a ready preview with two routes. */
     private fun TestScope.loadReadyPreview() {
         routing.routes = twoRoutes()
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
+    }
+
+    /** Runs the two steps of the destination flow: place details, then "View routes". */
+    private fun selectPlace(place: PlaceResult) {
+        viewModel.onPlaceSelected(place)
+        viewModel.onViewRoutes()
     }
 
     private fun twoRoutes() = listOf(
@@ -608,7 +618,7 @@ class SearchViewModelTest {
         runCurrent()
 
         val place = testPlace()
-        viewModel.onPlaceSelected(place)
+        selectPlace(place)
 
         assertEquals(RouteUiState.Loading(place), viewModel.routeState.value)
         runCurrent()
@@ -622,6 +632,129 @@ class SearchViewModelTest {
         assertEquals(2, ready.preview.routes.size)
         assertEquals("blue", viewModel.uiState.value.query)
         assertFalse(viewModel.uiState.value.isPanelVisible)
+    }
+
+    @Test
+    fun selectingPlace_opensPlaceDetailsWithoutRequestingRoutes() = runTest(dispatcher) {
+        val place = testPlace()
+        routing.routes = twoRoutes()
+
+        viewModel.onPlaceSelected(place)
+        runCurrent()
+
+        val details = viewModel.placeDetails.value
+        assertNotNull("place details open in step 1", details)
+        assertEquals(place, details!!.place)
+        assertFalse(details.isLoadingDetails)
+        assertTrue("no route request before View routes", routing.calls.isEmpty())
+        assertEquals(RouteUiState.None, viewModel.routeState.value)
+
+        viewModel.onViewRoutes()
+        assertTrue(viewModel.routeState.value is RouteUiState.Loading)
+        runCurrent()
+
+        assertEquals(1, routing.calls.size)
+        assertTrue(viewModel.routeState.value is RouteUiState.Ready)
+    }
+
+    @Test
+    fun placeDetails_loadsExtraDetailsAndShowsLoadingMeanwhile() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        details.needs = { it.id == "p1" }
+        details.beforeReturn = { gate.await() }
+        details.enriched = { it.copy(phone = "+1 717-555-0100", fullAddress = "100 Industrial Road, York, PA") }
+
+        viewModel.onPlaceSelected(testPlace())
+        runCurrent()
+
+        assertTrue(viewModel.placeDetails.value!!.isLoadingDetails)
+        assertTrue(routing.calls.isEmpty())
+        gate.complete(Unit)
+        runCurrent()
+
+        val details = viewModel.placeDetails.value!!
+        assertFalse(details.isLoadingDetails)
+        assertEquals("+1 717-555-0100", details.place.phone)
+        assertEquals("100 Industrial Road, York, PA", details.place.fullAddress)
+        assertEquals(1, this@SearchViewModelTest.details.calls.size)
+    }
+
+    @Test
+    fun dismissingPreview_keepsPlaceDetailsForTheBackStep() = runTest(dispatcher) {
+        loadReadyPreview()
+        assertNotNull(viewModel.placeDetails.value)
+
+        viewModel.onRoutePreviewDismissed()
+
+        assertEquals(RouteUiState.None, viewModel.routeState.value)
+        assertNotNull("Back returns to place details", viewModel.placeDetails.value)
+
+        viewModel.onPlaceDetailsDismissed()
+        assertNull(viewModel.placeDetails.value)
+    }
+
+    @Test
+    fun initialRoutePreview_keepsAvoidTollsAndHighwaysOffUntilTheUserTurnsThemOn() = runTest(dispatcher) {
+        routing.routes = twoRoutes()
+        selectPlace(testPlace())
+        runCurrent()
+
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertFalse(ready.preferences.avoidTolls)
+        assertFalse(ready.preferences.avoidHighways)
+        assertFalse(ready.preferences.avoidFerries)
+        assertEquals(RoutePreferences(), routing.routePreferences.single())
+    }
+
+    @Test
+    fun changingAvoidOptions_requestsRoutesAgainWithTollsHighwaysAndFerries() = runTest(dispatcher) {
+        loadReadyPreview()
+        val preferences = RoutePreferences(
+            avoidTolls = true,
+            avoidHighways = true,
+            avoidFerries = true,
+        )
+
+        viewModel.onRoutePreferencesChanged(preferences)
+
+        val loading = viewModel.routeState.value as RouteUiState.Loading
+        assertEquals(preferences, loading.preferences)
+        runCurrent()
+
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals(preferences, ready.preferences)
+        assertEquals(2, routing.calls.size)
+        assertEquals(preferences, routing.routePreferences.last())
+    }
+
+    @Test
+    fun viewRoutes_showsAtMostThreeRouteOptions() = runTest(dispatcher) {
+        routing.routes = listOf(
+            testRoute("route-0", 3000.0, 300.0),
+            testRoute("route-1", 3200.0, 330.0),
+            testRoute("route-2", 3400.0, 360.0),
+            testRoute("route-3", 3600.0, 390.0),
+        )
+
+        selectPlace(testPlace())
+        runCurrent()
+
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals(listOf("route-0", "route-1", "route-2"), ready.preview.routes.map { it.id })
+    }
+
+    @Test
+    fun startNavigation_clearsPlaceDetails() = runTest(dispatcher) {
+        routing.routes = listOf(routeWithSteps("route-0"))
+        viewModel.onUserLocationChanged(routeStart)
+        selectPlace(testPlace())
+        runCurrent()
+        assertNotNull(viewModel.placeDetails.value)
+
+        viewModel.onStartNavigation()
+
+        assertNotNull(viewModel.navigationState.value)
+        assertNull(viewModel.placeDetails.value)
     }
 
     @Test
@@ -641,7 +774,7 @@ class SearchViewModelTest {
         loadReadyPreview()
         val first = (viewModel.routeState.value as RouteUiState.Ready).preview.requestId
 
-        viewModel.onPlaceSelected(testPlace("p2", "Ferry Building"))
+        selectPlace(testPlace("p2", "Ferry Building"))
         runCurrent()
 
         val second = (viewModel.routeState.value as RouteUiState.Ready).preview.requestId
@@ -660,7 +793,7 @@ class SearchViewModelTest {
     @Test
     fun routeNetworkError_setsFailedAndRetryRequestsAgain() = runTest(dispatcher) {
         routing.error = IOException("offline")
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
 
         val failed = viewModel.routeState.value as RouteUiState.Failed
@@ -680,7 +813,7 @@ class SearchViewModelTest {
     @Test
     fun noDrivingRoute_setsNoRouteFailure() = runTest(dispatcher) {
         routing.routes = emptyList()
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
 
         val failed = viewModel.routeState.value as RouteUiState.Failed
@@ -710,7 +843,7 @@ class SearchViewModelTest {
         viewModel.onUserLocationChanged(gps)
         val place = testPlace("p1", "Eiffel Tower", GeoPoint(48.8738, 2.2950))
 
-        viewModel.onPlaceSelected(place)
+        selectPlace(place)
         runCurrent()
 
         assertEquals(listOf(gps to place.coordinate), routing.calls)
@@ -734,7 +867,7 @@ class SearchViewModelTest {
         runCurrent()
         assertEquals(center, photon.calls.single().second)
 
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         assertEquals(center, routing.calls.single().first)
     }
@@ -1008,7 +1141,7 @@ class SearchViewModelTest {
             routeWithSteps("route-1", distanceMeters = 1700.0, durationSeconds = 150.0),
         )
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onRouteSelected("route-1")
 
@@ -1082,7 +1215,7 @@ class SearchViewModelTest {
     fun startNavigation_preparesVoiceAndSpeaksFirstInstructionWithShortDelay() = runTest(dispatcher) {
         routing.routes = listOf(routeWithSteps("route-0"))
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
 
         viewModel.onStartNavigation()
@@ -1100,7 +1233,7 @@ class SearchViewModelTest {
     fun voiceGuidance_speaksEachApproachingManeuverOnceAndStopsAtRouteEnd() = runTest(dispatcher) {
         routing.routes = listOf(routeWithThreeLegs())
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
 
         viewModel.onStartNavigation()
@@ -1144,7 +1277,7 @@ class SearchViewModelTest {
     fun voiceGuidance_skippedManeuverIsNotSpoken() = runTest(dispatcher) {
         routing.routes = listOf(routeWithThreeLegs())
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         assertEquals(1, voice.spoken.size)
@@ -1161,12 +1294,12 @@ class SearchViewModelTest {
     fun startingANewRoute_speaksItsFirstInstructionAgain() = runTest(dispatcher) {
         routing.routes = listOf(routeWithThreeLegs())
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         viewModel.onEndNavigation()
 
-        viewModel.onPlaceSelected(testPlace("p2", "Ferry Building"))
+        selectPlace(testPlace("p2", "Ferry Building"))
         runCurrent()
         viewModel.onStartNavigation()
 
@@ -1185,7 +1318,7 @@ class SearchViewModelTest {
         advanceTimeBy(350)
         runCurrent()
         assertTrue(viewModel.uiState.value.isPanelVisible)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
 
         viewModel.onStartNavigation()
@@ -1210,7 +1343,7 @@ class SearchViewModelTest {
     fun userLocationUpdates_advanceNavigationProgress() = runTest(dispatcher) {
         routing.routes = listOf(routeWithSteps("route-0"))
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
 
@@ -1226,9 +1359,81 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun navigationProgress_neverSlipsBackOnANoisyFix() = runTest(dispatcher) {
+        routing.routes = listOf(routeWithSteps("route-0"))
+        viewModel.onUserLocationChanged(routeStart)
+        selectPlace(testPlace())
+        runCurrent()
+        viewModel.onStartNavigation()
+
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 600.0), heading = 0f, speedMph = 20f))
+        val forward = viewModel.navigationState.value!!
+        assertEquals("Arrive at destination", forward.step!!.instruction)
+        assertEquals(600.0, forward.traveledMeters, 3.0)
+        assertEquals(600.0, forward.remainingDistanceMeters, 3.0)
+        assertEquals(600.0, forward.distanceToStepMeters, 3.0)
+
+        // A fix that reads behind the last progress must not move the banner or the puck target back.
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 540.0), heading = 0f, speedMph = 20f))
+        val held = viewModel.navigationState.value!!
+        assertEquals("Arrive at destination", held.step!!.instruction)
+        assertEquals(600.0, held.traveledMeters, 3.0)
+        assertEquals(600.0, held.remainingDistanceMeters, 3.0)
+        assertEquals(600.0, held.distanceToStepMeters, 3.0)
+    }
+
+    @Test
+    fun navigationProgress_holdsTheBannerStepThroughTheJunction() = runTest(dispatcher) {
+        // The route with steps turns at 40% of 1200 m, at 480 m.
+        routing.routes = listOf(routeWithSteps("route-0"))
+        viewModel.onUserLocationChanged(routeStart)
+        selectPlace(testPlace())
+        runCurrent()
+        viewModel.onStartNavigation()
+
+        // 10 m past the turn at 20 mph: still inside the 2.5 s advance margin (about 22 m).
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 490.0), heading = 0f, speedMph = 20f))
+        val justPast = viewModel.navigationState.value!!
+        assertEquals("Turn right onto 2nd Street", justPast.step!!.instruction)
+        assertEquals(0.0, justPast.distanceToStepMeters, 0.1)
+        assertEquals(490.0, justPast.traveledMeters, 0.5)
+
+        // 30 m past the turn the margin is cleared, so the banner shows the arrival.
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 510.0), heading = 0f, speedMph = 20f))
+        val cleared = viewModel.navigationState.value!!
+        assertEquals("Arrive at destination", cleared.step!!.instruction)
+        assertEquals(510.0, cleared.traveledMeters, 0.5)
+        assertEquals(690.0, cleared.distanceToStepMeters, 0.5)
+        assertEquals(690.0, cleared.remainingDistanceMeters, 0.5)
+    }
+
+    @Test
+    fun navigationProgress_placesStepsOnGeometryNotOnSummedStepDistances() = runTest(dispatcher) {
+        // Round the step distance fields wrongly; the step locations still sit at 600 m and 1050 m.
+        val route = routeWithThreeLegs().let { route ->
+            route.copy(steps = route.steps.map { step -> step.copy(distanceMeters = 100.0) })
+        }
+        routing.routes = listOf(route)
+        viewModel.onUserLocationChanged(routeStart)
+        selectPlace(testPlace())
+        runCurrent()
+        viewModel.onStartNavigation()
+
+        val atStart = viewModel.navigationState.value!!
+        assertEquals("Turn right onto 2nd Street", atStart.step!!.instruction)
+        assertEquals("the first turn sits at 600 m on the route line", 600.0, atStart.distanceToStepMeters, 2.0)
+
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 620.0), heading = 0f, speedMph = 0f))
+        val afterFirstTurn = viewModel.navigationState.value!!
+        assertEquals("Turn left onto 3rd Street", afterFirstTurn.step!!.instruction)
+        assertEquals(430.0, afterFirstTurn.distanceToStepMeters, 2.0)
+        assertEquals(880.0, afterFirstTurn.remainingDistanceMeters, 2.0)
+    }
+
+    @Test
     fun startingNavigation_withoutLocation_usesRouteOriginUntilFixArrives() = runTest(dispatcher) {
         routing.routes = listOf(routeWithSteps("route-0"))
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
 
         viewModel.onStartNavigation()
@@ -1259,7 +1464,7 @@ class SearchViewModelTest {
     @Test
     fun endNavigation_clearsNavigationAndRoutePreview() = runTest(dispatcher) {
         routing.routes = listOf(routeWithSteps("route-0"))
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         assertNotNull(viewModel.navigationState.value)
@@ -1273,7 +1478,7 @@ class SearchViewModelTest {
     @Test
     fun endingNavigation_stopsProgressUpdatesFromLocation() = runTest(dispatcher) {
         routing.routes = listOf(routeWithSteps("route-0"))
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         viewModel.onEndNavigation()
@@ -1284,13 +1489,13 @@ class SearchViewModelTest {
     }
 
     @Test
-    fun selectingNewPlaceWhileNavigating_endsNavigation() = runTest(dispatcher) {
+    fun selectingNewPlaceWhileNavigating_endsNavigationAndOpensNewPreview() = runTest(dispatcher) {
         routing.routes = listOf(routeWithSteps("route-0"))
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
 
-        viewModel.onPlaceSelected(testPlace("p2", "Ferry Building"))
+        selectPlace(testPlace("p2", "Ferry Building"))
         runCurrent()
 
         assertNull(viewModel.navigationState.value)
@@ -1357,25 +1562,54 @@ class SearchViewModelTest {
             routeWithHighway("route-0", distanceMeters = 5000.0, durationSeconds = 300.0),
             routeWithSteps("route-1", distanceMeters = 5600.0, durationSeconds = 360.0),
         )
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         assertEquals("route-0", (viewModel.routeState.value as RouteUiState.Ready).preview.selectedRouteId)
 
         viewModel.onAvoidHighwaysChanged(true)
+
+        val loading = viewModel.routeState.value as RouteUiState.Loading
+        assertTrue(loading.preferences.avoidHighways)
+        runCurrent()
 
         val ready = viewModel.routeState.value as RouteUiState.Ready
         assertTrue(ready.preferences.avoidHighways)
         assertEquals("route-1", ready.preview.selectedRouteId)
         assertEquals("route-1", ready.preview.selectedRoute.id)
         assertEquals("all options stay on the map", listOf("route-0", "route-1"), ready.preview.routes.map { it.id })
-        assertEquals("avoiding must not request routes again", 1, routing.calls.size)
+        assertEquals("avoiding requests routes again with the new preference", 2, routing.calls.size)
+        assertTrue(routing.routePreferences.last().avoidHighways)
 
         viewModel.onAvoidHighwaysChanged(false)
+        runCurrent()
 
         val back = viewModel.routeState.value as RouteUiState.Ready
         assertFalse(back.preferences.avoidHighways)
         assertEquals("route-0", back.preview.selectedRouteId)
-        assertEquals(1, routing.calls.size)
+        assertEquals(3, routing.calls.size)
+        assertFalse(routing.routePreferences.last().avoidHighways)
+    }
+
+    @Test
+    fun avoidHighways_canSelectAnAvoidingRouteOutsideTheThreeFastest() = runTest(dispatcher) {
+        routing.routes = listOf(
+            routeWithHighway("route-0", distanceMeters = 5000.0, durationSeconds = 300.0),
+            routeWithHighway("route-1", distanceMeters = 5100.0, durationSeconds = 310.0),
+            routeWithHighway("route-2", distanceMeters = 5200.0, durationSeconds = 320.0),
+            routeWithSteps("route-3", distanceMeters = 5600.0, durationSeconds = 400.0),
+        )
+        selectPlace(testPlace())
+        runCurrent()
+
+        viewModel.onAvoidHighwaysChanged(true)
+        runCurrent()
+
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals("the avoiding route is selected even when it is fourth fastest", "route-3", ready.preview.selectedRouteId)
+        assertEquals("the preview still offers at most three options", 3, ready.preview.routes.size)
+        assertTrue("the selected avoiding route stays on the map", ready.preview.routes.any { it.id == "route-3" })
+        assertEquals("the fastest route stays first as the Best option", "route-0", ready.preview.routes.first().id)
+        assertTrue(hasRouteAvoidingHighways(ready.preview.routes, ready.preferences))
     }
 
     @Test
@@ -1384,10 +1618,11 @@ class SearchViewModelTest {
             routeWithHighway("route-0", distanceMeters = 5000.0, durationSeconds = 300.0),
             routeWithHighway("route-1", distanceMeters = 6000.0, durationSeconds = 380.0),
         )
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
 
         viewModel.onAvoidHighwaysChanged(true)
+        runCurrent()
 
         val ready = viewModel.routeState.value as RouteUiState.Ready
         assertTrue(ready.preferences.avoidHighways)
@@ -1398,7 +1633,7 @@ class SearchViewModelTest {
     @Test
     fun avoidHighwaysChange_isIgnoredUntilRoutesAreReady() = runTest(dispatcher) {
         routing.routes = listOf(routeWithSteps("route-0"))
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         assertTrue(viewModel.routeState.value is RouteUiState.Loading)
 
         viewModel.onAvoidHighwaysChanged(true)
@@ -1479,7 +1714,7 @@ class SearchViewModelTest {
         val route = routeWithSteps("route-0")
         routing.routes = listOf(route)
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         return route
@@ -1545,11 +1780,8 @@ class SearchViewModelTest {
         viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
         val offRouteState = viewModel.navigationState.value!!
         assertTrue(offRouteState.isOffRoute)
-        assertEquals(
-            "the old instruction stays until the new route arrives",
-            "Turn right onto 2nd Street",
-            offRouteState.step!!.instruction,
-        )
+        assertNull("the old maneuver is locked out while rerouting", offRouteState.step)
+        assertEquals(0.0, offRouteState.distanceToStepMeters, 0.0)
         assertEquals("voice guidance pauses on the route left behind", spokenBefore, voice.spoken.size)
 
         // The reroute request fires right away, with no debounce wait, from that fix and heading.
@@ -1559,9 +1791,9 @@ class SearchViewModelTest {
         assertEquals(testPlace().coordinate, routing.calls[1].second)
         assertEquals(90f, routing.originHeadings[1])
 
-        // While the request is in flight the driver stays off-route and the old instruction stays.
+        // While the request is in flight the driver stays off-route and no stale step is shown.
         assertTrue(viewModel.navigationState.value!!.isOffRoute)
-        assertEquals("Turn right onto 2nd Street", viewModel.navigationState.value!!.step!!.instruction)
+        assertNull(viewModel.navigationState.value!!.step)
 
         gate.complete(Unit)
         runCurrent()
@@ -1603,21 +1835,26 @@ class SearchViewModelTest {
     }
 
     @Test
-    fun offRoute_alignedHeadingConfirmsOnOneFixPastThreshold() = runTest(dispatcher) {
+    fun offRoute_alignedHeadingConfirmsAfterTwoFixesAndSendsHeading() = runTest(dispatcher) {
         startNorthRoute()
-        val off = eastOf(routeStart, 16.0)
+        val first = eastOf(routeStart, 16.0)
+        val second = eastOf(routeStart, 18.0)
 
-        viewModel.onUserLocationFix(fixAt(off, heading = 0f))
+        // One noisy fix past 50 ft with the heading still along the road must not freeze guidance.
+        viewModel.onUserLocationFix(fixAt(first, heading = 0f))
+        assertFalse("one noisy fix past the threshold stays on route", viewModel.navigationState.value!!.isOffRoute)
+        assertEquals(1, routing.calls.size)
+
+        routing.routes = listOf(rerouteRouteFrom(second))
+        viewModel.onUserLocationFix(fixAt(second, heading = 0f))
         assertTrue(
-            "one fix past the tightened threshold confirms off-route without waiting for a second fix",
+            "a second good fix past the threshold confirms off-route",
             viewModel.navigationState.value!!.isOffRoute,
         )
-
-        routing.routes = listOf(rerouteRouteFrom(off))
         runCurrent()
 
         assertEquals("the reroute fires right away", 2, routing.calls.size)
-        assertEquals(off, routing.calls[1].first)
+        assertEquals(second, routing.calls[1].first)
         assertEquals(0f, routing.originHeadings[1])
         assertFalse(viewModel.navigationState.value!!.isOffRoute)
     }
@@ -1663,7 +1900,7 @@ class SearchViewModelTest {
     fun goingStraightPastTurn_confirmsOffRouteUnder50FeetAndReroutesFromThatFix() = runTest(dispatcher) {
         routing.routes = listOf(turningRoute())
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         val corner = northOf(routeStart, 400.0)
@@ -1682,11 +1919,7 @@ class SearchViewModelTest {
 
         val offRouteState = viewModel.navigationState.value!!
         assertTrue("a fix past the turn must release the puck even under 50 ft from the old route", offRouteState.isOffRoute)
-        assertEquals(
-            "the old instruction stays until the new route arrives",
-            "Turn right onto 2nd Street",
-            offRouteState.step!!.instruction,
-        )
+        assertNull("the old maneuver is locked out while rerouting", offRouteState.step)
 
         runCurrent()
         assertEquals("one preview request and one immediate reroute request", 2, routing.calls.size)
@@ -1704,7 +1937,7 @@ class SearchViewModelTest {
     fun turningOffRouteUnder50Feet_confirmsAtOnceWhenDistanceGrows() = runTest(dispatcher) {
         routing.routes = listOf(turningRoute())
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         val corner = northOf(routeStart, 400.0)
@@ -1730,7 +1963,7 @@ class SearchViewModelTest {
     fun normalTurnOntoRoute_staysOnRouteThroughTheCorner() = runTest(dispatcher) {
         routing.routes = listOf(turningRoute())
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onStartNavigation()
         val corner = northOf(routeStart, 400.0)
@@ -1762,11 +1995,7 @@ class SearchViewModelTest {
         assertEquals("the reroute request fires right away", 2, routing.calls.size)
         val duringFailure = viewModel.navigationState.value!!
         assertTrue("the driver is still off-route after a failed reroute", duringFailure.isOffRoute)
-        assertEquals(
-            "the old instruction stays when rerouting fails",
-            "Turn right onto 2nd Street",
-            duringFailure.step!!.instruction,
-        )
+        assertNull("no stale maneuver is shown when rerouting fails", duringFailure.step)
 
         // A new fix right after the failure must not start a retry during the cooldown.
         routing.error = null
@@ -1816,6 +2045,40 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun offRoute_twoGoodFixesBackOnRoute_resumeGuidanceAndDropThePendingReroute() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+        val gate = CompletableDeferred<Unit>()
+        routing.beforeReturn = { gate.await() }
+        routing.routes = listOf(rerouteRouteFrom(off))
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f))
+        runCurrent()
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+        assertEquals(2, routing.calls.size)
+
+        // Back on the route line for one fix: still off-route, so one noisy fix cannot cancel.
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 100.0), heading = 0f))
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+
+        // A second good fix back on the line resumes guidance on the current route.
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 120.0), heading = 0f))
+        val resumed = viewModel.navigationState.value!!
+        assertFalse("guidance resumes on the current route", resumed.isOffRoute)
+        assertEquals("Turn right onto 2nd Street", resumed.step!!.instruction)
+        assertEquals(1200.0 - 120.0, resumed.remainingDistanceMeters, 5.0)
+        assertEquals(480.0 - 120.0, resumed.distanceToStepMeters, 5.0)
+
+        // The dropped reroute must not replace the route when its late answer arrives.
+        gate.complete(Unit)
+        runCurrent()
+        routing.beforeReturn = null
+        assertEquals("no new reroute is needed", 2, routing.calls.size)
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals("route-0", ready.preview.selectedRouteId)
+        assertFalse(viewModel.navigationState.value!!.isOffRoute)
+    }
+
+    @Test
     fun endingNavigation_cancelsInFlightRerouteAndIgnoresLateReply() = runTest(dispatcher) {
         startNorthRoute()
         val off = eastOf(routeStart, 16.0)
@@ -1856,9 +2119,10 @@ class SearchViewModelTest {
             routeWithSteps("route-1", distanceMeters = 5600.0, durationSeconds = 360.0),
         )
         viewModel.onUserLocationChanged(routeStart)
-        viewModel.onPlaceSelected(testPlace())
+        selectPlace(testPlace())
         runCurrent()
         viewModel.onAvoidHighwaysChanged(true)
+        runCurrent()
         viewModel.onStartNavigation()
         assertEquals("route-1", (viewModel.routeState.value as RouteUiState.Ready).preview.selectedRouteId)
 
@@ -1879,5 +2143,104 @@ class SearchViewModelTest {
         assertEquals("reroute-street", ready.preview.selectedRouteId)
         assertEquals("reroute-street", ready.preview.selectedRoute.id)
         assertEquals("Turn left onto New Avenue", viewModel.navigationState.value!!.step!!.instruction)
+    }
+
+    @Test
+    fun reroute_passesAllAvoidOptionsAndOffersAtMostThreeRoutes() = runTest(dispatcher) {
+        routing.routes = listOf(routeWithSteps("route-0"))
+        viewModel.onUserLocationChanged(routeStart)
+        selectPlace(testPlace())
+        runCurrent()
+        val preferences = RoutePreferences(avoidTolls = true, avoidHighways = true, avoidFerries = true)
+        viewModel.onRoutePreferencesChanged(preferences)
+        runCurrent()
+        viewModel.onStartNavigation()
+
+        val off = eastOf(routeStart, 16.0)
+        routing.routes = (0..3).map { index ->
+            rerouteRouteFrom(off, id = "reroute-$index").copy(
+                durationSeconds = 80.0 + index * 10.0,
+                geometry = listOf(off, northOf(off, 400.0), northOf(off, 800.0)).map { point ->
+                    GeoPoint(point.latitude, point.longitude + index * 0.01)
+                },
+            )
+        }
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        runCurrent()
+
+        assertEquals(preferences, routing.routePreferences.last())
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals(preferences, ready.preferences)
+        assertEquals("reroute preview keeps at most three options", 3, ready.preview.routes.size)
+        assertEquals(listOf("reroute-0", "reroute-1", "reroute-2"), ready.preview.routes.map { it.id })
+        assertEquals("reroute-0", ready.preview.selectedRouteId)
+    }
+
+    @Test
+    fun reroute_lockedOutBanner_appliesNewRouteStepSeededFromTheLatestFix() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+        val gate = CompletableDeferred<Unit>()
+        routing.beforeReturn = { gate.await() }
+        routing.routes = listOf(rerouteRouteFrom(off))
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        runCurrent()
+        assertEquals(2, routing.calls.size)
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+        assertNull(
+            "the previous route's step must be suppressed while the reroute is in flight",
+            viewModel.navigationState.value!!.step,
+        )
+
+        // The driver keeps moving along the future reroute while the request is in flight.
+        val moved = northOf(off, 450.0)
+        viewModel.onUserLocationFix(fixAt(moved, heading = 0f, speedMph = 25f))
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+        assertNull("the banner stays locked out until the new route is ready", viewModel.navigationState.value!!.step)
+
+        gate.complete(Unit)
+        runCurrent()
+        routing.beforeReturn = null
+
+        // The new route's banner is seeded from the newest fix snapped onto the new route line,
+        // not from the route origin, and the lockout is cleared in the same state update.
+        val navigation = viewModel.navigationState.value!!
+        assertFalse(navigation.isOffRoute)
+        assertEquals("Arrive at destination", navigation.step!!.instruction)
+        assertEquals(ManeuverIcon.ARRIVE, navigation.step!!.icon)
+        assertEquals(350.0, navigation.distanceToStepMeters, 10.0)
+        assertEquals(350.0, navigation.remainingDistanceMeters, 10.0)
+        assertEquals(35.0, navigation.remainingDurationSeconds, 1.5)
+        assertEquals("the same snapped progress trims the new route line", 450.0, navigation.traveledMeters, 10.0)
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals("reroute-0", ready.preview.selectedRouteId)
+    }
+
+    @Test
+    fun reroute_whileInFlight_keepsProgressAndStepHiddenOnRepeatedFixes() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+        val gate = CompletableDeferred<Unit>()
+        routing.beforeReturn = { gate.await() }
+        routing.routes = listOf(rerouteRouteFrom(off))
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        runCurrent()
+
+        val seconds = viewModel.navigationState.value!!
+        assertEquals("the off-route fix does not advance progress on the old route", 1200.0, seconds.remainingDistanceMeters, 1.0)
+        assertNull(seconds.step)
+
+        viewModel.onUserLocationFix(fixAt(eastOf(routeStart, 30.0), heading = 90f, speedMph = 22f))
+        val more = viewModel.navigationState.value!!
+        assertTrue(more.isOffRoute)
+        assertNull("off-route fixes must not bring the old step back", more.step)
+        assertEquals("remaining distance is frozen until the new route arrives", seconds.remainingDistanceMeters, more.remainingDistanceMeters, 0.0)
+        assertEquals("ETA is frozen until the new route arrives", seconds.etaEpochMillis, more.etaEpochMillis)
+
+        gate.complete(Unit)
+        runCurrent()
+        routing.beforeReturn = null
+        assertFalse(viewModel.navigationState.value!!.isOffRoute)
+        assertNotNull(viewModel.navigationState.value!!.step)
     }
 }

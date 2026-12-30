@@ -11,6 +11,7 @@ import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.PlaceShortcut
 import com.razor.drive.model.SavedPlaces
 import com.razor.drive.model.mergeRecent
+import com.razor.drive.model.updateSavedPlaces
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -25,6 +26,9 @@ interface SavedPlacesRepository {
 
     /** Saves [place] as [shortcut], or clears the shortcut when [place] is null. */
     suspend fun setShortcut(shortcut: PlaceShortcut, place: PlaceResult?)
+
+    /** Adds [place] to saved places when [saved] is true, or removes it when false. */
+    suspend fun setSaved(place: PlaceResult, saved: Boolean)
 }
 
 private val Context.placesDataStore: DataStore<Preferences> by preferencesDataStore(name = "razor_places")
@@ -43,6 +47,7 @@ class DataStoreSavedPlacesRepository(context: Context) : SavedPlacesRepository {
                 home = PlaceResultCodec.decode(preferences[Keys.HOME]),
                 work = PlaceResultCodec.decode(preferences[Keys.WORK]),
                 recents = PlaceResultCodec.decodeList(preferences[Keys.RECENTS]),
+                saved = PlaceResultCodec.decodeList(preferences[Keys.SAVED]),
             )
         }
 
@@ -67,9 +72,17 @@ class DataStoreSavedPlacesRepository(context: Context) : SavedPlacesRepository {
         }
     }
 
+    override suspend fun setSaved(place: PlaceResult, saved: Boolean) {
+        dataStore.edit { preferences ->
+            val current = PlaceResultCodec.decodeList(preferences[Keys.SAVED])
+            preferences[Keys.SAVED] = PlaceResultCodec.encodeList(updateSavedPlaces(current, place, saved))
+        }
+    }
+
     private object Keys {
         val HOME = stringPreferencesKey("home_place")
         val WORK = stringPreferencesKey("work_place")
         val RECENTS = stringPreferencesKey("recent_places")
+        val SAVED = stringPreferencesKey("saved_places")
     }
 }

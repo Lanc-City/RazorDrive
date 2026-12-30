@@ -1,6 +1,7 @@
 package com.razor.drive.ui.map
 
 import androidx.compose.runtime.Immutable
+import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.RoutePreview
 
 /** Colors for route lines, endpoint markers, and route bubbles, taken from the active theme. */
@@ -15,6 +16,10 @@ data class RouteOverlayPalette(
     val badgeTextColor: Int,
     val alternativeBadgeColor: Int,
     val alternativeBadgeTextColor: Int,
+    val moderateTrafficColor: Int,
+    val slowTrafficColor: Int,
+    val heavyTrafficColor: Int,
+    val stoppedTrafficColor: Int,
 )
 
 /**
@@ -26,6 +31,14 @@ data class RouteOverlayPalette(
  *   position, so the start dot where the route was built is not drawn next to it.
  * @property showBadges True in the route preview to draw a duration and distance bubble on each
  *   route. False during navigation, where only the active route line is drawn.
+ * @property trimFromMeters During navigation, the distance along the selected route line that
+ *   the driver has already covered, in meters, or null to draw the whole line. The map cuts the
+ *   selected route line (and its traffic colors) at this distance. It comes from the same
+ *   monotonic snapped progress that drives the puck and the turn banner, so passed road is not
+ *   left highlighted.
+ * @property showSelectedRoute False while the driver is off the route and a reroute is in
+ *   progress: the old route line no longer leads where the driver is, so the map hides that line
+ *   and its traffic colors until the new route arrives with its own trimmed line.
  */
 @Immutable
 data class RouteOverlayState(
@@ -33,4 +46,19 @@ data class RouteOverlayState(
     val palette: RouteOverlayPalette,
     val showOrigin: Boolean = true,
     val showBadges: Boolean = true,
+    val trimFromMeters: Double? = null,
+    val showSelectedRoute: Boolean = true,
+)
+
+/**
+ * Destination pin shown on the map while the place details sheet is open, before routes are
+ * requested.
+ *
+ * @property place Selected place; its coordinate is where the pin tip points.
+ * @property palette Colors that follow the active theme.
+ */
+@Immutable
+data class PlacePinState(
+    val place: PlaceResult,
+    val palette: RouteOverlayPalette,
 )

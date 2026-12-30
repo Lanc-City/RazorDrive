@@ -2,6 +2,8 @@ package com.razor.drive.data.places
 
 import com.razor.drive.data.network.JsonHttpClient
 import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.OpeningHoursDay
+import com.razor.drive.model.PlaceOpeningHours
 import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.PlaceType
 import com.razor.drive.model.SearchProvider
@@ -36,7 +38,9 @@ class GoogleWebSearchService(
         withContext(ioDispatcher) {
             val url = googleMapsSearchUrl(baseUrl, query, bias)
             val body = http.get(url, HEADERS, GOOGLE_TIMEOUT_MILLIS)
-            GoogleWebSearchParser.parse(body, bias).take(limit)
+            // Rank for the typed text before the limit, so a local name match is not cut off by
+            // distant Google results that arrived first.
+            rankPlaces(GoogleWebSearchParser.parse(body, bias), query, bias).take(limit)
         }
 
     private companion object {
@@ -86,7 +90,9 @@ object GoogleWebSearchParser {
             val result = entryToPlace(entry, bias) ?: continue
             if (seen.add(result.id)) places += result
         }
-        return places
+        // Google can put a distant branch above a nearby one. Rank toward the user's bias so
+        // local businesses appear first without extra query words.
+        return places.sortedBy { it.distanceMiles ?: Double.MAX_VALUE }
     }
 
     private fun parseJson(body: String): JSONArray? {
@@ -116,11 +122,17 @@ object GoogleWebSearchParser {
         val categoryList = (0 until (categories?.length() ?: 0)).mapNotNull { index ->
             categories?.optString(index)?.trim()?.takeIf { it.isNotEmpty() }
         }
-        val subtitle = cleanAddress(details.optString(ADDRESS_INDEX).trim(), name)
-            .ifEmpty { categoryList.firstOrNull() ?: formatCoordinates(latitude, longitude) }
+        val fullAddress = cleanAddress(details.optString(ADDRESS_INDEX).trim(), name)
+            .ifEmpty { details.optString(ADDRESS_LINE_INDEX).trim() }
+        val subtitle = fullAddress.ifEmpty { categoryList.firstOrNull() ?: formatCoordinates(latitude, longitude) }
         val featureId = details.optString(FEATURE_ID_INDEX).trim()
         val placeId = details.optString(PLACE_ID_INDEX).trim()
         val stableId = featureId.ifEmpty { placeId }.ifEmpty { formatCoordinates(latitude, longitude) }
+        val reviewBlock = details.optJSONArray(RATING_INDEX)
+        val rating = reviewBlock?.optDouble(RATING_VALUE_INDEX, Double.NaN)?.takeIf { it.isFinite() && it in 0.0..5.0 }
+        val reviewCount = reviewBlock?.optInt(RATING_COUNT_INDEX, 0)?.takeIf { it > 0 }
+        val phone = phoneFrom(details)
+        val website = details.optJSONArray(WEBSITE_INDEX)?.optString(0)?.trim().orEmpty()
         return PlaceResult(
             id = "google:$stableId",
             name = name,
@@ -128,8 +140,72 @@ object GoogleWebSearchParser {
             coordinate = coordinate,
             type = googlePlaceType(categoryList),
             distanceMiles = distanceMiles(bias, coordinate),
+            fullAddress = fullAddress,
+            categoryLabel = categoryList.firstOrNull().orEmpty(),
+            rating = rating,
+            reviewCount = reviewCount,
+            phone = phone,
+            website = website,
+            openingHours = parseHours(details.optJSONArray(HOURS_INDEX)),
         )
     }
+
+    /** Reads the primary phone number from Google's nested contact block. */
+    private fun phoneFrom(details: JSONArray): String {
+        val contact = details.optJSONArray(PHONE_INDEX) ?: return ""
+        val primary = contact.optJSONArray(0) ?: return ""
+        val value = primary.opt(0)
+        val text = when (value) {
+            is String -> value
+            is JSONArray -> value.optString(0)
+            else -> ""
+        }
+        return text.trim()
+    }
+
+    /**
+     * Reads Google's weekly hours block: seven day entries, each with day name and time strings,
+     * plus a current-day status with `Open` or `Closed` and a detail such as `Closes 11 PM`.
+     */
+    private fun parseHours(block: JSONArray?): PlaceOpeningHours? {
+        val week = block?.optJSONArray(0) ?: return null
+        val byDay = HashMap<String, String>()
+        for (index in 0 until week.length()) {
+            val entry = week.optJSONArray(index) ?: continue
+            val dayName = entry.optString(0).trim()
+            if (dayName.isEmpty()) continue
+            val ranges = entry.optJSONArray(3)
+            val texts = ArrayList<String>()
+            if (ranges != null) {
+                for (rangeIndex in 0 until ranges.length()) {
+                    val range = ranges.optJSONArray(rangeIndex) ?: continue
+                    val text = range.optString(0).trim()
+                        .replace('\u202f', ' ')
+                    if (text.isNotEmpty()) texts += text
+                }
+            }
+            byDay[dayName.lowercase(Locale.US)] = texts.joinToString(", ").ifEmpty { "Closed" }
+        }
+        if (byDay.isEmpty()) return null
+        val days = DAY_ORDER.map { day ->
+            OpeningHoursDay(day, byDay[day.lowercase(Locale.US)] ?: "Closed")
+        }
+        val current = block.optJSONArray(1)
+        val flag = current?.optJSONArray(8)?.optString(0)?.trim().orEmpty()
+        val detail = current?.optJSONArray(4)?.optString(0)?.trim().orEmpty()
+        val openNow = when {
+            flag.equals("Open", ignoreCase = true) -> true
+            flag.equals("Closed", ignoreCase = true) -> false
+            else -> null
+        }
+        return PlaceOpeningHours(
+            days = days,
+            openNow = openNow,
+            statusText = detail.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    private val DAY_ORDER = listOf("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
     /** Drops a leading place name from the full address, so it reads `1451 W Covell Blvd, ...`. */
     private fun cleanAddress(fullAddress: String, name: String): String {
@@ -165,6 +241,13 @@ object GoogleWebSearchParser {
     private const val PLACE_ID_INDEX = 78
     private const val CATEGORIES_INDEX = 13
     private const val ADDRESS_INDEX = 18
+    private const val ADDRESS_LINE_INDEX = 39
+    private const val RATING_INDEX = 4
+    private const val RATING_VALUE_INDEX = 7
+    private const val RATING_COUNT_INDEX = 8
+    private const val WEBSITE_INDEX = 7
+    private const val PHONE_INDEX = 178
+    private const val HOURS_INDEX = 203
 
     private val FOOD_WORDS = listOf(
         "restaurant", "cafe", "coffee", "bakery", "bar", "pub", "pizza", "food", "diner", "bistro",

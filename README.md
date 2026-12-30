@@ -1,8 +1,8 @@
 # RazorDrive
 
-RazorDrive is a clean-room Android navigation app with no account, no login, and no API keys. It pairs a MapLibre map with key-free place search, OSRM driving routes, turn-by-turn guidance, live Waze road reports, DeFlock camera warnings, and a Waze-style driving view.
+RazorDrive is a clean-room Android navigation app with no account, no login, and no API keys. It pairs a MapLibre map with key-free place search, live traffic-aware driving corridors, OSRM and Valhalla turn-by-turn guidance, live Waze road reports, DeFlock camera warnings, and a Waze-style driving view.
 
-**Status:** v0.3.0, early development. The phone app works. Android Auto is only a placeholder.
+**Status:** v0.4.0, early development. The phone app works. Android Auto is only a placeholder.
 
 ## Features
 
@@ -23,26 +23,36 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 - Key-free place search. **Google** web search runs first, with **Photon** and **Nominatim** fallbacks.
 - **Use without Google** skips Google search and turns off all Waze requests.
 - The search fallback switch can stop the Nominatim fallback.
-- Debounced search with stale-reply protection, a top-match card, and **Go** buttons.
+- Debounced search (300 ms) with stale-reply protection and query-aware local ranking: places whose name or category matches the typed words come first, a name that starts with the typed text gets an extra boost, and distance from the current location or map center breaks ties, so nearby businesses win. When a place matches every query word in its name or category, unrelated results and partial matches are left out, so short prefixes such as "pa" or "pa fit" return the local name match instead of far-away addresses or state codes.
 - **Home** and **Work** shortcuts, plus a recent destinations list stored on the device.
-- Search is biased around the current location, with the map center as a fallback.
+- Tapping a result opens a **place details** sheet first: the map centers a destination pin and the sheet shows the place name, an **Open now** / **Closed** badge, category, rating, distance, full address, **Save**, **Call**, **Share**, and **More** actions, expandable Monday–Sunday opening hours, and a pinned **View routes** button. Missing sections stay hidden.
+- Google details come from the search reply. For OpenStreetMap results, missing phone, website, and opening hours load through a Nominatim lookup.
+- **Save** keeps places in local storage on the device.
 
 ### Driving routes and preview
-- Driving-only routes from the public **OSRM** server, with alternatives when OSRM returns them.
-- Route preview shows travel time, distance, destination, main roads ("Via …"), and one chip per route option.
-- Time and distance bubbles on the map. Tap a route line or bubble to select it.
-- **Avoid highways** picks the fastest returned route that stays off motorway-style highways. If every returned route uses a highway, the fastest route stays selected and the sheet says so.
+- An anonymous **Google** live route corridor gives the route line, live travel time, traffic samples, and road closure or restriction warnings. The request carries only the origin and destination coordinates, the driving travel mode, and options such as avoiding highways. It sends no account, profile, sign-in, or cookie data. While **Use without Google** is on, this corridor source is skipped.
+- Turn-by-turn steps and street names come from the public **OSRM** server first, with the public **Valhalla** server as fallback. Each maneuver is projected onto the corridor line and step lengths are measured along it, so turn callouts and off-route checks follow the route drawn on the map.
+- When the Google corridor is rate-limited, slow, fails, returns no data, or does not match a turn route, routing falls back to direct OSRM, then direct Valhalla. If no turn-by-turn source is available, the live corridor is kept without steps.
+- Routes are requested only after **View routes** on the place details sheet. Up to three driving routes are drawn on the map.
+- Route preview shows the selected route's live travel time, distance, destination, main roads ("Via …"), an **Avoid** pill, and **Go now**.
+- Duration callout pills sit on every route: `13 min • Best` marks the fastest route, the other routes show their duration, and the selected route is highlighted. Tap a callout or route line to select it.
+- Slow traffic from the live corridor samples is drawn on the route line: amber for moderate, orange for slow, red for heavy, and dark red for stopped traffic. Free-flow stretches keep the normal route color. The slow-traffic colors show on the selected route, on alternative routes that have corridor samples, and during navigation.
+- Road closure and restriction warnings from the selected route's live corridor appear in the route preview sheet: red for closures and amber for other restrictions. The notice list scrolls when there are many notices.
+- **Avoid** opens options for tolls, highways, and ferries. Changing an option requests routes again. Google receives an `avoid` list, Valhalla receives `use_tolls`, `use_highways`, and `use_ferries`, and OSRM tries the matching `exclude` classes. The public OSRM server rejects those exclusions, so OSRM falls back to its returned alternatives and, when highways are avoided, picks the fastest route that stays off highways. If every returned route uses a highway, the fastest route stays selected and the sheet says so.
 - Route lines and the map follow the active light or dark theme.
 
 ### Turn-by-turn navigation
 - Top instruction banner with maneuver icon, street instruction, and distance to the next maneuver.
 - Bottom trip bar with arrival time, time left, distance left, and **End**.
 - Off-route detection and automatic rerouting:
-  - A 50 ft distance rule acts as the fallback.
+  - A 50 ft distance rule acts as the fallback and needs two good fixes in a row past it, so one noisy fix with the heading still on the road does not freeze guidance.
   - Fast checks confirm off-route on one good fix when the driver goes straight past a turn, or turns away while the distance to the route grows (heading divergence of 40° or more at 5 mph or more).
   - Normal turns, lane offsets, U-turns near the turn zone, and coarse fixes above 100 m do not trigger a false off-route.
-  - While off-route, the puck follows real GPS fixes instead of snapping back to the old route line.
+  - While off-route, the banner says "Off route · Rerouting…", the puck follows real GPS fixes instead of snapping back to the old route line, and voice guidance pauses.
+  - Two good fixes in a row back on the current route line resume guidance and drop the pending reroute.
   - A new route is requested at once from the latest position and heading, with an 8-second cooldown and a single reroute job. Ending navigation cancels it.
+  - Route progress never slips backwards on GPS noise, so the banner distance and maneuver step advance steadily.
+  - During guidance the puck keeps its heading arrow from the route direction even at low speed, the camera stays in follow mode, and the viewport padding eases instead of jumping. Rotation, theme changes, and the Back button keep the active trip; only **End** (or choosing a new destination) leaves guidance.
 - Spoken guidance with Android TextToSpeech: the first instruction plays shortly after guidance starts, each maneuver is announced once as the driver approaches (about 450 m before a turn and 160 m before arrival), and speech ducks other audio with transient audio focus.
 
 ### Live road reports and alerts
@@ -88,15 +98,16 @@ RazorDrive sends requests only to the services needed for the feature you use. I
 | Map rendering | [MapLibre Android SDK](https://github.com/maplibre/maplibre-native) | Runs on the device |
 | Google place search | Google Maps web search | Query and viewport around the search bias. No API key, account, sign-in, or cookies |
 | Photon place search | [Photon](https://photon.komoot.io/) (Komoot) | Query and search bias |
-| Nominatim fallback | [Nominatim](https://nominatim.openstreetmap.org/) (OpenStreetMap Foundation) | Query, search bias, and view box |
-| Driving routes and reroutes | [OSRM](https://project-osrm.org/) demo server | Origin, destination, and optionally origin heading |
+| Nominatim fallback and place details | [Nominatim](https://nominatim.openstreetmap.org/) (OpenStreetMap Foundation) | Search query, search bias, and view box; or OSM place lookup with extra tags for phone, website, and opening hours |
+| Live route corridor and reroutes | Google Maps directions web endpoint | Origin, destination, driving mode, optional avoid flags for highways, tolls, and ferries, and language/region. No API key, account, sign-in, or cookies. A browser User-Agent header is sent so Google returns the route page |
+| Turn-by-turn steps | [OSRM](https://project-osrm.org/) demo server (primary), [Valhalla](https://valhalla.github.io/valhalla/) public server (fallback) | Origin, destination, optionally origin heading, and avoid options for tolls, highways, and ferries. No account or profile data |
 | Live road reports | Waze app-server protocol and live-map feed | Anonymous in-memory session and bounding box around the driver or map view. Disabled while **Use without Google** is on |
 | DeFlock cameras | OpenStreetMap via public Overpass mirrors | Bounding query around the driver or map view |
 | Posted speed limits | OpenStreetMap via public Overpass mirrors | Road query around the driver |
 
-Location is used on the device for the map, puck, navigation progress, route origin, speed HUD, and nearby report queries. Coordinates are sent to the services above when a feature needs them. Saving Home, Work, or recent destinations stores those places only in local app storage.
+Location is used on the device for the map, puck, navigation progress, route origin, speed HUD, and nearby report queries. Coordinates are sent to the services above when a feature needs them. Saving Home, Work, saved places, or recent destinations stores those places only in local app storage.
 
-The public OSRM, Overpass, Photon, Nominatim, and Waze endpoints are shared services without an uptime guarantee. Waze integrations are undocumented and may change or refuse requests. For a production app, point the clients at your own endpoints.
+The public OSRM, Valhalla, Overpass, Photon, Nominatim, and Waze endpoints are shared services without an uptime guarantee. The Google live corridor uses a key-free web endpoint, not the paid Google Routes API; it can change or be rate-limited, and direct OSRM or Valhalla routing then takes over. Waze integrations are undocumented and may change or refuse requests. For a production app, point the clients at your own endpoints.
 
 ## Requirements
 
@@ -157,19 +168,21 @@ Key implementation notes:
 - **Camera behavior** lives in `ui/map/CameraController.kt`. The driving view uses a 55° tilt, zoom 18.2 to 17.0, and a 72% / 46% screen anchor. The Map view mode sets the pitch, and Auto zoom sets the speed-based zoom. A manual pan, drag, or zoom keeps the camera lock until **Recenter**.
 - **Map and puck rendering** live in `ui/map/MapCanvas.kt`, `ui/map/MapController.kt`, and `ui/map/NavGlide.kt`.
 - **Search, route preview, navigation, and rerouting** are owned by `ui/search/SearchViewModel.kt`.
-- **Network clients** use OkHttp and the platform `org.json` parser, with a shared `User-Agent`.
+- **Network clients** use OkHttp and the platform `org.json` parser, with a shared `User-Agent`. The Google Maps directions page request uses a browser `User-Agent` so Google serves the route page.
+- **Routing** lives in `data/routing/`. `CorridorRoutingService` combines the Google corridor with OSRM or Valhalla steps; `RouteCorridorAlignment.kt` matches the corridor and projects maneuvers onto it.
 
 ## Limitations
 
 - The interface is English only, and distances, speeds, and limits use US customary units (miles, mph, feet).
 - There are no offline maps. Map tiles, search, routes, and live reports need a network connection.
-- **Avoid highways** only chooses among the alternatives OSRM returns. The public OSRM server does not compute avoided routes on request.
-- Google search uses a key-free web endpoint, not the paid Google Places API. It can change or be rate-limited, so Photon and Nominatim remain as fallbacks.
+- **Avoid highways** is honored by Google and Valhalla. The public OSRM server rejects the motorway exclusion, so an OSRM-only fallback can still include highways.
+- Google search and the Google live corridor use key-free web endpoints, not paid Google APIs. They can change or be rate-limited, so Photon and Nominatim remain as search fallbacks, and direct OSRM and Valhalla remain as routing fallbacks.
+- Slow-traffic colors and closure or restriction notices appear only when the live Google corridor supplies samples or warnings. Routes from the direct OSRM or Valhalla fallback carry no traffic colors or notices.
 - Waze data comes from undocumented endpoints and may stop working. If the live-map feed is refused (for example with HTTP 403), available reports are kept and other sources still load.
 - Android Auto shows a "coming in a later milestone" placeholder screen.
 
 ## Credits and trademarks
 
-Map data © OpenStreetMap contributors. Routing by OSRM. Map tiles, fonts, and sprites by OpenFreeMap. Search by Google, Photon, and Nominatim. Live road reports from Waze. Camera and speed limit data from OpenStreetMap via Overpass.
+Map data © OpenStreetMap contributors. Live route corridors by Google. Turn-by-turn routing by OSRM and Valhalla. Map tiles, fonts, and sprites by OpenFreeMap. Search by Google, Photon, and Nominatim. Live road reports from Waze. Camera and speed limit data from OpenStreetMap via Overpass.
 
-RazorDrive is not affiliated with or endorsed by Waze, Google, DeFlock, OpenStreetMap, OSRM, MapLibre, OpenFreeMap, Komoot, or Nominatim. All third-party names and marks belong to their owners.
+RazorDrive is not affiliated with or endorsed by Waze, Google, DeFlock, OpenStreetMap, OSRM, Valhalla, MapLibre, OpenFreeMap, Komoot, or Nominatim. All third-party names and marks belong to their owners.

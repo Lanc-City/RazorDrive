@@ -41,6 +41,7 @@ object AppViewModelProvider {
                 placeSearchRepository = container.placeSearchRepository,
                 routingService = container.routingService,
                 settingsRepository = container.settingsRepository,
+                placeDetailsRepository = container.placeDetailsRepository,
                 navigationVoice = container.navigationVoice,
             )
         }

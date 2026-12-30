@@ -11,10 +11,10 @@ class OffRouteDetectorTest {
     private val thresholdMeters = 50.0 * 0.3048
 
     @Test
-    fun defaultThreshold_isInside45To60FeetAndConfirmsOnOneFix() {
+    fun defaultThreshold_isInside45To60FeetAndConfirmsAfterTwoFixes() {
         assertEquals(50.0, tuning.offRouteDistanceFeet, 0.0)
         assertTrue(tuning.offRouteDistanceFeet in 45.0..60.0)
-        assertEquals(1, tuning.confirmFixes)
+        assertEquals(2, tuning.confirmFixes)
         assertEquals(thresholdMeters, tuning.offRouteDistanceMeters, 1e-9)
     }
 
@@ -45,18 +45,27 @@ class OffRouteDetectorTest {
     }
 
     @Test
-    fun singleFixBeyondThreshold_confirmsOffRouteAtOnce() {
+    fun alignedHeadingBeyondThreshold_confirmsOnlyAfterASecondGoodFix() {
         val detector = OffRouteDetector()
 
-        val confirmed = detector.onFix(
+        val first = detector.onFix(
             distanceFromRouteMeters = thresholdMeters + 0.5,
             headingDegrees = 0f,
             routeHeadingDegrees = 0.0,
             speedMph = 30f,
             accuracyMeters = 5f,
         )
+        assertFalse("one noisy fix past 50 ft with the heading still on the road must not confirm", first)
+        assertFalse(detector.isOffRoute)
 
-        assertTrue("one good fix past 50 ft must confirm off-route at once", confirmed)
+        val second = detector.onFix(
+            distanceFromRouteMeters = thresholdMeters + 0.5,
+            headingDegrees = 0f,
+            routeHeadingDegrees = 0.0,
+            speedMph = 30f,
+            accuracyMeters = 5f,
+        )
+        assertTrue("two good fixes past 50 ft must confirm off-route", second)
         assertTrue(detector.isOffRoute)
     }
 

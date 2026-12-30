@@ -34,6 +34,8 @@ class PlaceSearchParsersTest {
         assertEquals(37.7955, cafe.coordinate.latitude, 0.0)
         assertEquals(-122.4019, cafe.coordinate.longitude, 0.0)
         assertEquals("photon:N:123", cafe.id)
+        assertEquals("N123", cafe.osmRef)
+        assertEquals("115 Sansome Street, Financial District, San Francisco, California, United States", cafe.fullAddress)
         assertNotNull(cafe.distanceMiles)
         assertTrue(cafe.distanceMiles!! > 1.0 && cafe.distanceMiles!! < 3.0)
         assertEquals("California, United States", places[1].subtitle)
@@ -106,6 +108,27 @@ class PlaceSearchParsersTest {
         assertEquals("Hotel Example", place.name)
         assertEquals("5 Rue de Test, Paris, France", place.subtitle)
         assertEquals(PlaceType.LODGING, place.type)
+    }
+
+    @Test
+    fun nominatimParser_readsExtraTagsPhoneWebsiteAndHours() {
+        val body = """
+            [
+              {"place_id":42,"osm_type":"node","osm_id":123,"lat":"37.7955","lon":"-122.4019",
+               "category":"amenity","type":"cafe","name":"Blue Bottle Coffee",
+               "display_name":"Blue Bottle Coffee, 1 Ferry Building, San Francisco, California, 94111, United States",
+               "extratags":{"phone":"+1 415-555-0100","website":"https://bluebottlecoffee.com","opening_hours":"Mo-Fr 07:00-18:00"}}
+            ]
+        """.trimIndent()
+
+        val place = NominatimResponseParser.parse(body, bias).single()
+
+        assertEquals("N123", place.osmRef)
+        assertEquals("+1 415-555-0100", place.phone)
+        assertEquals("https://bluebottlecoffee.com", place.website)
+        assertEquals("7 AM – 6 PM", place.openingHours!!.days.first().hours)
+        assertEquals("Closed", place.openingHours!!.days.last().hours)
+        assertEquals("cafe", place.categoryLabel)
     }
 
     @Test

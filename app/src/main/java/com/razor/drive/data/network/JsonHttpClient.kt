@@ -96,17 +96,20 @@ class JsonHttpClient(
         const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
 
         /** Identifies RazorDrive to the public OpenStreetMap services. */
-        const val USER_AGENT = "RazorDrive/0.3.0 (Android; com.razor.drive)"
+        const val USER_AGENT = "RazorDrive/0.4.0 (Android; com.razor.drive)"
 
         fun createClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(16, TimeUnit.SECONDS)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                    .header("User-Agent", USER_AGENT)
-                    .build()
-                chain.proceed(request)
+                val original = chain.request()
+                // Keep a per-request User-Agent when a service needs one, such as Google Maps.
+                if (original.header("User-Agent") != null) {
+                    chain.proceed(original)
+                } else {
+                    chain.proceed(original.newBuilder().header("User-Agent", USER_AGENT).build())
+                }
             }
             .build()
     }

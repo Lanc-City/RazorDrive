@@ -264,10 +264,21 @@ class NavGlideTest {
         val startToEnd = metersBetween(origin, samples.first().coordinate)
         assertTrue(startToEnd < 0.05)
 
-        // It ends on the route at the last snapped fix (96 m along the route: 16 m up the second leg).
+        // Near the last fix time the puck is at the last snapped fix (96 m along the route: 16 m
+        // up the second leg). With no more fixes after that, dead reckoning keeps it rolling along
+        // the route instead of stopping at the last fix.
+        val atLastFix = samples.first { it.time >= 8.0 - 1e-9 }
         val lastSnapped = north(16.0, from = corner)
+        assertTrue(
+            "at the last fix the puck was ${metersBetween(atLastFix.coordinate, lastSnapped)} m from it",
+            metersBetween(atLastFix.coordinate, lastSnapped) < 0.8,
+        )
         val last = samples.last()
-        assertTrue("the puck must reach the last fix, was ${metersBetween(last.coordinate, lastSnapped)} m away", metersBetween(last.coordinate, lastSnapped) < 0.05)
+        val pastLastFix = metersBetween(last.coordinate, lastSnapped)
+        assertTrue(
+            "after the last fix the puck keeps rolling along the route, moved $pastLastFix m past it",
+            pastLastFix > 8.0,
+        )
 
         // Heading follows the road: east on the first leg, north after the corner, and eases around it.
         val eastHeading = samples.first { it.time in 3.0..3.5 }.headingDegrees
@@ -397,13 +408,22 @@ class NavGlideTest {
         glide.onFix(fixAt(north(90.0), speedMph = 20f, heading = 0f), 0.0)
         val pastCorner = north(108.0)
         glide.onFix(fixAt(pastCorner, speedMph = 20f, heading = 0f), 1.0)
-        // While the old route still guides, the puck glides only to the turn corner and stops there.
+        // While the old route still guides, the puck stays on the old route line instead of jumping
+        // to the real fix past the corner. Dead reckoning keeps it on the line; it does not stop
+        // at the corner while the route is still active.
         var time = 1.0
-        while (glide.isMoving && time < 3.0) {
+        repeat(30) {
             time += frameStep
             glide.advance(time)
         }
-        assertTrue(metersBetween(glide.current!!.coordinate, corner) < 0.05)
+        assertTrue(
+            "the puck must stay on the old route line while that route guides",
+            distanceToPolyline(glide.current!!.coordinate, listOf(origin, corner, eastEnd)) < 0.05,
+        )
+        assertTrue(
+            "the puck must not jump to the fix past the corner yet",
+            metersBetween(glide.current!!.coordinate, pastCorner) > 5.0,
+        )
 
         glide.leaveRoute()
         assertTrue(
@@ -457,19 +477,227 @@ class NavGlideTest {
             distanceToPolyline(rejoined, newLine) < 0.05,
         )
 
-        // Progress now follows the new route north.
+        // Progress now follows the new route north: after the fix the puck rolls past the fix
+        // point at about 25 mph (11 m/s) instead of stopping on it.
         val nextFix = north(20.0, from = offStreet)
         var time = 2.0
         var frame = glide.onFix(fixAt(nextFix, speedMph = 25f, heading = 0f), time)!!
-        while (glide.isMoving && time < 5.0) {
+        val deadline = time + 1.0
+        while (glide.isMoving && time < deadline) {
             time += frameStep
             frame = glide.advance(time)!!
         }
+        val alongNewRoute = metersBetween(offStreet, frame.coordinate)
         assertTrue(
-            "the puck must reach the fix on the new route, was ${metersBetween(frame.coordinate, nextFix)} m away",
-            metersBetween(frame.coordinate, nextFix) < 0.05,
+            "one second after the fix the puck rolls north on the new route, was $alongNewRoute m along",
+            alongNewRoute in 20.0..34.0,
         )
         assertTrue(distanceToPolyline(frame.coordinate, newLine) < 0.05)
+    }
+
+    @Test
+    fun offRoute_turnsWithTheDeviceHeadingBeforeTheTrailBends() {
+        val glide = NavGlide()
+        val route = DrivingRoute(
+            id = "route-turn",
+            distanceMeters = 200.0,
+            durationSeconds = 20.0,
+            geometry = listOf(origin, north(200.0)),
+        )
+        glide.setRoute(route)
+        glide.onFix(fixAt(origin, speedMph = 25f, heading = 0f), 0.0)
+        // The driver turns off the route and is still heading north-east at the first fix off it.
+        val firstOff = destinationPoint(origin, 30.0, 20.0)
+        val offFix = fixAt(firstOff, speedMph = 20f, heading = 60f)
+        glide.onFix(offFix, 1.0)
+        glide.leaveRoute()
+        assertEquals("leaving the route starts from the device heading", 60f, glide.current!!.headingDegrees!!, 1f)
+        var time = 1.0
+        repeat(59) {
+            time += frameStep
+            glide.advance(time)
+        }
+        // On the next fix the driver already heads east, but the recorded trail bends only 45 degrees.
+        val secondOff = north(8.0, from = east(8.0, from = firstOff))
+        time = 2.0
+        glide.onFix(fixAt(secondOff, speedMph = 20f, heading = 90f), time)
+        repeat(24) {
+            time += frameStep
+            glide.advance(time)
+        }
+        val heading = glide.current!!.headingDegrees!!
+        assertTrue(
+            "the puck must face the way the driver goes right away, was $heading instead of 90",
+            headingError(heading, 90f) < 12f,
+        )
+    }
+
+    @Test
+    fun offRoute_abruptHeadingChangeTurnsAtABoundedRate() {
+        val glide = NavGlide()
+        val route = DrivingRoute(
+            id = "route-flip",
+            distanceMeters = 200.0,
+            durationSeconds = 20.0,
+            geometry = listOf(origin, north(200.0)),
+        )
+        glide.setRoute(route)
+        glide.onFix(fixAt(origin, speedMph = 25f, heading = 0f), 0.0)
+        glide.onFix(fixAt(east(30.0), speedMph = 25f, heading = 0f), 1.0)
+        glide.leaveRoute()
+        var time = 1.0
+        var previousHeading = glide.current!!.headingDegrees!!
+        var biggestStep = 0.0
+        fun record(frame: GlideFrame) {
+            val heading = frame.headingDegrees ?: return
+            biggestStep = maxOf(
+                biggestStep,
+                kotlin.math.abs(shortestAngleDelta(previousHeading.toDouble(), heading.toDouble())),
+            )
+            previousHeading = heading
+        }
+        repeat(59) {
+            time += frameStep
+            record(glide.advance(time)!!)
+        }
+        // The device heading flips by 180 degrees while the puck keeps rolling north.
+        time = 2.0
+        record(glide.onFix(fixAt(north(10.0, from = east(30.0)), speedMph = 25f, heading = 180f), time)!!)
+        var headingHalfway = previousHeading
+        val deadline = time + 1.6
+        var elapsed = 0
+        while (time < deadline - 1e-9) {
+            time += frameStep
+            record(glide.advance(time)!!)
+            elapsed++
+            if (elapsed == 9) headingHalfway = previousHeading
+        }
+        assertTrue("a new heading must ease, not snap, biggest frame turn was $biggestStep", biggestStep <= 4.05)
+        assertTrue(
+            "the puck must not spin through the full half turn at once, was $headingHalfway after 0.15 s",
+            headingError(headingHalfway, 180f) > 100f,
+        )
+        assertTrue(
+            "the puck must still reach the new heading, was ${glide.current!!.headingDegrees}",
+            headingError(glide.current!!.headingDegrees, 180f) < 5f,
+        )
+    }
+
+    @Test
+    fun offRoute_noisyBackwardFixDoesNotPullThePuckBack() {
+        val glide = NavGlide()
+        val route = DrivingRoute(
+            id = "route-noise",
+            distanceMeters = 200.0,
+            durationSeconds = 20.0,
+            geometry = listOf(origin, north(200.0)),
+        )
+        glide.setRoute(route)
+        glide.onFix(fixAt(origin, speedMph = 25f, heading = 0f), 0.0)
+        val offStart = east(30.0)
+        glide.onFix(fixAt(offStart, speedMph = 25f, heading = 0f), 1.0)
+        glide.leaveRoute()
+        var time = 1.0
+        repeat(59) {
+            time += frameStep
+            glide.advance(time)
+        }
+        // A clean fix 12 m up the street the driver actually took.
+        time = 2.0
+        glide.onFix(fixAt(north(12.0, from = offStart), speedMph = 25f, heading = 0f), time)
+        repeat(59) {
+            time += frameStep
+            glide.advance(time)
+        }
+        val beforeNoise = metersBetween(offStart, glide.current!!.coordinate)
+        // One noisy fix 4 m behind the newest point must not fold the trail back.
+        time = 3.0
+        glide.onFix(fixAt(north(8.0, from = offStart), speedMph = 25f, heading = 0f), time)
+        var lowest = beforeNoise
+        repeat(36) {
+            time += frameStep
+            val frame = glide.advance(time)!!
+            lowest = minOf(lowest, metersBetween(offStart, frame.coordinate))
+        }
+        assertTrue(
+            "the puck must never move back on one noisy fix, went from $beforeNoise m to $lowest m",
+            lowest >= beforeNoise - 0.05,
+        )
+        assertEquals(
+            "the puck must finish the clean leg",
+            12.0,
+            metersBetween(offStart, glide.current!!.coordinate),
+            0.05,
+        )
+        repeat(23) {
+            time += frameStep
+            glide.advance(time)
+        }
+        // The next clean fix rolls on normally from the point the puck reached.
+        time = 4.0
+        glide.onFix(fixAt(north(24.0, from = offStart), speedMph = 25f, heading = 0f), time)
+        repeat(72) {
+            time += frameStep
+            glide.advance(time)
+        }
+        assertEquals(
+            "the puck must reach the next clean fix",
+            24.0,
+            metersBetween(offStart, glide.current!!.coordinate),
+            0.05,
+        )
+    }
+
+    @Test
+    fun offRoute_twoBackwardFixesInARow_followTheDriverBack() {
+        val glide = NavGlide()
+        val route = DrivingRoute(
+            id = "route-back",
+            distanceMeters = 200.0,
+            durationSeconds = 20.0,
+            geometry = listOf(origin, north(200.0)),
+        )
+        glide.setRoute(route)
+        glide.onFix(fixAt(origin, speedMph = 25f, heading = 0f), 0.0)
+        val offStart = east(30.0)
+        glide.onFix(fixAt(offStart, speedMph = 25f, heading = 0f), 1.0)
+        glide.leaveRoute()
+        var time = 1.0
+        repeat(59) {
+            time += frameStep
+            glide.advance(time)
+        }
+        time = 2.0
+        glide.onFix(fixAt(north(20.0, from = offStart), speedMph = 25f, heading = 0f), time)
+        repeat(59) {
+            time += frameStep
+            glide.advance(time)
+        }
+        // First fix behind the trail: noise, the puck finishes north.
+        time = 3.0
+        glide.onFix(fixAt(north(12.0, from = offStart), speedMph = 25f, heading = 180f), time)
+        repeat(59) {
+            time += frameStep
+            glide.advance(time)
+        }
+        assertEquals(20.0, metersBetween(offStart, glide.current!!.coordinate), 0.05)
+        // Second fix in a row behind the trail: a real turn-around, the puck follows it back.
+        time = 4.0
+        glide.onFix(fixAt(north(4.0, from = offStart), speedMph = 25f, heading = 180f), time)
+        repeat(72) {
+            time += frameStep
+            glide.advance(time)
+        }
+        assertEquals(
+            "the puck must follow the real turn-around",
+            4.0,
+            metersBetween(offStart, glide.current!!.coordinate),
+            0.05,
+        )
+        assertTrue(
+            "the puck must face the way it goes after the turn-around, was ${glide.current!!.headingDegrees}",
+            headingError(glide.current!!.headingDegrees, 180f) < 6f,
+        )
     }
 
     @Test
@@ -538,6 +766,295 @@ class NavGlideTest {
 
         assertEquals(0f, frame.speedMph, 0f)
         assertFalse(glide.isMoving)
+    }
+
+    @Test
+    fun activeRoute_usesFedTrackerProgressAsItsTarget() {
+        val glide = NavGlide()
+        val route = DrivingRoute(id = "route-fed", distanceMeters = 200.0, durationSeconds = 20.0, geometry = listOf(origin, north(200.0)))
+        glide.setRoute(route)
+        var time = 0.0
+        var frame: GlideFrame = glide.onFix(fixAt(north(80.0), speedMph = 0f, heading = 0f), 0.0)!!
+        assertEquals("the raw fix sits at 80 m", 80.0, metersBetween(origin, frame.coordinate), 0.1)
+
+        // The tracker reports 70 m, behind the raw fix projection. The puck eases back to the fed
+        // progress with bounded correction. A standstill fix repeating the raw position each
+        // second keeps the motion clock fresh while the puck settles.
+        glide.setRouteTraveled(70.0)
+        var nextFixTime = 1.0
+        fun advanceToStop(deadline: Double) {
+            while (glide.isMoving && time < deadline) {
+                time += frameStep
+                frame = if (time >= nextFixTime - 1e-9) {
+                    nextFixTime += 1.0
+                    glide.onFix(fixAt(north(80.0), speedMph = 0f, heading = 0f), time)!!
+                } else {
+                    glide.advance(time)!!
+                }
+            }
+        }
+        advanceToStop(deadline = 8.0)
+        assertFalse("the puck settles at the fed progress and stops", glide.isMoving)
+        assertEquals(70.0, metersBetween(origin, frame.coordinate), 0.1)
+
+        // A newer tracked progress moves the target forward. Stale or lower values are ignored.
+        glide.setRouteTraveled(75.0)
+        advanceToStop(deadline = 14.0)
+        assertFalse("the puck settles at the newer fed progress and stops", glide.isMoving)
+        assertEquals(75.0, metersBetween(origin, frame.coordinate), 0.1)
+
+        glide.setRouteTraveled(72.0)
+        assertFalse(glide.isMoving)
+        assertEquals(75.0, metersBetween(origin, frame.coordinate), 0.1)
+    }
+
+    @Test
+    fun activeRoute_lateFix_keepsRollingAndCorrectsWithoutJump() {
+        val glide = NavGlide()
+        val finish = north(400.0)
+        val route = DrivingRoute(id = "route-late", distanceMeters = 400.0, durationSeconds = 40.0, geometry = listOf(origin, finish))
+        glide.setRoute(route)
+
+        // Fixes at 0 s, 1 s, then a late fix at 3 s, and no more after that.
+        val fixPoints = listOf(origin, north(15.0), north(42.0))
+        val samples = simulate(
+            glide = glide,
+            endSeconds = 6.5,
+            fixTimes = listOf(0.0, 1.0, 3.0),
+            fixFor = { index -> fixAt(fixPoints[index], speedMph = 30f, heading = 0f) },
+        )
+
+        // Every frame stays on the route line and never jumps.
+        for (sample in samples) {
+            assertTrue(
+                "at t=${sample.time} the puck was ${distanceToSegment(sample.coordinate, origin, finish)} m off the route",
+                distanceToSegment(sample.coordinate, origin, finish) < 0.05,
+            )
+        }
+        val allSteps = steps(samples)
+        assertTrue("the puck must never jump, biggest step was ${allSteps.max()} m", allSteps.max() < 0.7)
+
+        // While the fix is late (1.5 s to 2.5 s) the puck keeps rolling instead of stopping at the
+        // last fix at 15 m.
+        val lateSamples = samples.filter { it.time in 1.5..2.5 }
+        val lateSteps = steps(lateSamples)
+        assertTrue(
+            "the puck must not stop while the fix is late, smallest step was ${lateSteps.min()} m",
+            lateSteps.min() > 0.08,
+        )
+        val atTwoSeconds = samples.first { it.time >= 2.0 - 1e-9 }
+        val alongAtTwo = metersBetween(origin, atTwoSeconds.coordinate)
+        assertTrue("the puck must roll past the last fix while the fix is late, was $alongAtTwo m along", alongAtTwo > 20.0)
+
+        // The late fix at 42 m lands close to the dead-reckoned position and corrects with a
+        // bounded rate, not a jump.
+        val rightAfterLateFix = samples.first { it.time >= 3.0 - 1e-9 }
+        val alongAfterFix = metersBetween(origin, rightAfterLateFix.coordinate)
+        assertTrue("the late fix must not jump the puck, was $alongAfterFix m along", alongAfterFix in 35.0..45.0)
+
+        // With no more fixes, dead reckoning stops 3 s after the last one, and the puck rests.
+        assertFalse("dead reckoning must stop 3 s after the last fix", glide.isMoving)
+        val resting = samples.last().coordinate
+        val later = glide.advance(7.0)!!
+        assertTrue("the stopped puck must not drift", metersBetween(resting, later.coordinate) < 0.01)
+    }
+
+    @Test
+    fun activeRoute_standstillFix_settlesAtTheFixAndStops() {
+        val glide = NavGlide()
+        val finish = north(400.0)
+        val route = DrivingRoute(id = "route-stop", distanceMeters = 400.0, durationSeconds = 40.0, geometry = listOf(origin, finish))
+        glide.setRoute(route)
+
+        // 10 mph for 2 s, then the driver stands still at about 4.6 m with speed 0.
+        val stoppedAt = north(4.6)
+        val samples = simulate(
+            glide = glide,
+            endSeconds = 8.0,
+            fixTimes = (0 until 8).map { it.toDouble() },
+            fixFor = { index ->
+                when (index) {
+                    0 -> fixAt(origin, speedMph = 10f, heading = 0f)
+                    1 -> fixAt(north(4.5), speedMph = 10f, heading = 0f)
+                    else -> fixAt(stoppedAt, speedMph = 0f, heading = 0f)
+                }
+            },
+        )
+
+        // The puck is still rolling just before the standstill fix.
+        val beforeStop = samples.first { it.time in 1.6..1.9 }
+        assertTrue("the puck rolls while the car moves", metersBetween(origin, beforeStop.coordinate) > 6.0)
+
+        // After the standstill fix it never rolls forward again; it settles back onto the fix.
+        val atStopFix = samples.first { it.time >= 2.0 - 1e-9 }
+        val forwardAfterStop = samples.filter { it.time >= 2.1 }
+            .maxOf { metersBetween(origin, it.coordinate) }
+        assertTrue(
+            "the puck must not roll forward after the standstill fix, was $forwardAfterStop m along vs ${metersBetween(origin, atStopFix.coordinate)} m",
+            forwardAfterStop <= metersBetween(origin, atStopFix.coordinate) + 0.05,
+        )
+
+        // It settles on the stopped position and comes to rest there.
+        val last = samples.last()
+        assertTrue(
+            "the puck must settle at the stopped fix, was ${metersBetween(last.coordinate, stoppedAt)} m away",
+            metersBetween(last.coordinate, stoppedAt) < 0.1,
+        )
+        assertFalse("the puck must stop once it settles at the standstill fix", glide.isMoving)
+        val atSevenSeconds = samples.first { it.time >= 7.0 - 1e-9 }
+        assertTrue("the settled puck must not drift", metersBetween(atSevenSeconds.coordinate, last.coordinate) < 0.01)
+    }
+
+    @Test
+    fun activeRoute_routeEnd_stopsAtDestination() {
+        val glide = NavGlide()
+        val finish = north(100.0)
+        val route = DrivingRoute(id = "route-end", distanceMeters = 100.0, durationSeconds = 10.0, geometry = listOf(origin, finish))
+        glide.setRoute(route)
+
+        // Fixes run past the destination, as GPS often does.
+        val fixPoints = listOf(origin, north(30.0), north(60.0), north(150.0), north(150.0))
+        val samples = simulate(
+            glide = glide,
+            endSeconds = 7.5,
+            fixTimes = listOf(0.0, 1.0, 2.0, 3.0, 4.0),
+            fixFor = { index -> fixAt(fixPoints[index], speedMph = 30f, heading = 0f) },
+        )
+
+        val furthest = samples.maxOf { metersBetween(origin, it.coordinate) }
+        assertTrue("the puck must never pass the destination, went $furthest m", furthest <= 100.05)
+        val last = samples.last()
+        assertTrue(
+            "the puck must end at the destination, was ${metersBetween(last.coordinate, finish)} m away",
+            metersBetween(last.coordinate, finish) < 0.05,
+        )
+        assertFalse("the puck must stop at the route end", glide.isMoving)
+        val atSevenSeconds = samples.first { it.time >= 7.0 - 1e-9 }
+        assertTrue("the stopped puck must not drift past the end", metersBetween(atSevenSeconds.coordinate, last.coordinate) < 0.01)
+    }
+
+    @Test
+    fun activeRoute_routeChange_snapsToNewRouteAndDropsOldSpeed() {
+        val glide = NavGlide()
+        val oldRoute = DrivingRoute(id = "old", distanceMeters = 300.0, durationSeconds = 30.0, geometry = listOf(origin, north(300.0)))
+        val newRoute = DrivingRoute(id = "new", distanceMeters = 300.0, durationSeconds = 30.0, geometry = listOf(origin, east(300.0)))
+        glide.setRoute(oldRoute)
+        var time = 0.0
+        var frame: GlideFrame = glide.onFix(fixAt(origin, speedMph = 20f, heading = 0f), 0.0)!!
+        while (time < 0.5) {
+            time += frameStep
+            frame = glide.advance(time)!!
+        }
+        assertTrue("the puck rolls along the old route first", metersBetween(origin, frame.coordinate) > 3.0)
+
+        // A new route arrives while the puck is between fixes. It snaps onto the new route line.
+        glide.setRoute(newRoute)
+        val snapped = glide.current!!.coordinate
+        assertTrue("the puck snaps onto the new route", distanceToSegment(snapped, origin, east(300.0)) < 0.05)
+
+        // The old route's speed is dropped: with no fix on the new route yet, the puck does not
+        // dead-reckon along it. Its heading turns to the new route while standing still.
+        while (time < 1.9) {
+            time += frameStep
+            frame = glide.advance(time)!!
+        }
+        assertTrue(
+            "no dead reckoning on the new route before its first fix, moved ${metersBetween(snapped, frame.coordinate)} m",
+            metersBetween(snapped, frame.coordinate) < 0.05,
+        )
+        assertEquals("the heading turns to the new route", 90f, frame.headingDegrees!!, 2f)
+
+        // The first fix on the new route starts motion along it, not along the old route.
+        time = 2.0
+        frame = glide.onFix(fixAt(east(10.0), speedMph = 20f, heading = 90f), time)!!
+        val deadline = time + 1.0
+        while (time < deadline) {
+            time += frameStep
+            frame = glide.advance(time)!!
+        }
+        assertTrue("the puck follows the new route line", distanceToSegment(frame.coordinate, origin, east(300.0)) < 0.05)
+        assertTrue("the puck moves along the new route", metersBetween(origin, frame.coordinate) > 5.0)
+    }
+
+    @Test
+    fun activeRoute_slowFrames_keepFullMotionWithoutStepping() {
+        val glide = NavGlide()
+        val route = DrivingRoute(id = "route-slow", distanceMeters = 400.0, durationSeconds = 40.0, geometry = listOf(origin, north(400.0)))
+        glide.setRoute(route)
+        // 5 fps: a slow frame that is longer than the old 0.1 s frame clamp.
+        val frameStep = 0.2
+        val speedMetersPerSecond = 15.0
+        var time = 0.0
+        var frame: GlideFrame = glide.onFix(fixAt(origin, speedMph = 33.5f, heading = 0f), 0.0)!!
+        val samples = mutableListOf<Pair<Double, GeoPoint>>()
+        var nextFixTime = 1.0
+        while (time < 4.0) {
+            time += frameStep
+            frame = if (time >= nextFixTime - 1e-9) {
+                val along = nextFixTime * speedMetersPerSecond
+                nextFixTime += 1.0
+                glide.onFix(fixAt(north(along), speedMph = 33.5f, heading = 0f), time)!!
+            } else {
+                glide.advance(time)!!
+            }
+            samples += time to frame.coordinate
+        }
+
+        val steady = samples.filter { it.first in 1.2..3.6 }
+        val steps = steady.zipWithNext { a, b -> metersBetween(a.second, b.second) }
+        val expected = speedMetersPerSecond * frameStep
+        steps.forEachIndexed { index, step ->
+            assertTrue(
+                "step $index at t=${steady[index + 1].first} was $step m, expected about $expected m",
+                step in expected * 0.85..expected * 1.15,
+            )
+        }
+    }
+
+    @Test
+    fun activeRoute_speedIncrease_rampsThePaceInsteadOfJumping() {
+        val glide = NavGlide()
+        val route = DrivingRoute(id = "route-ramp", distanceMeters = 600.0, durationSeconds = 60.0, geometry = listOf(origin, north(600.0)))
+        glide.setRoute(route)
+        val slowMeters = 4.47
+        val fastMeters = 13.41
+        // Slow fixes at 10 mph, then 30 mph fixes from t = 3 s on.
+        val fixAlong = listOf(0.0, slowMeters, 2 * slowMeters, 2 * slowMeters + fastMeters, 2 * slowMeters + 2 * fastMeters)
+        val fixTimes = listOf(0.0, 1.0, 2.0, 3.0, 4.0)
+        val samples = simulate(
+            glide = glide,
+            endSeconds = 4.5,
+            fixTimes = fixTimes,
+            fixFor = { index ->
+                val speed = if (index >= 3) 30f else 10f
+                fixAt(north(fixAlong[index]), speedMph = speed, heading = 0f)
+            },
+        )
+        val steps = samples.zipWithNext { a, b -> Triple(b.time, metersBetween(a.coordinate, b.coordinate), b) }
+        val slowStep = slowMeters / 60.0
+        val fastStep = fastMeters / 60.0
+
+        // Before the speed-up the puck rolls at the slow pace.
+        steps.filter { it.first in 2.5..2.9 }.forEach { (time, step, _) ->
+            assertTrue("slow step at t=$time was $step m", step in slowStep * 0.8..slowStep * 1.2)
+        }
+
+        // When the speed jumps from 10 to 30 mph the puck ramps up: no frame ever lurches past
+        // the new steady step, instead of kicking to the catch-up limit at once.
+        val rampSteps = steps.filter { it.first in 3.0..4.2 }
+        assertTrue(
+            "the ramp must speed up, biggest step was ${rampSteps.maxOf { it.second }} m",
+            rampSteps.maxOf { it.second } > fastStep * 0.6,
+        )
+        assertTrue(
+            "the ramp must be rate-damped, biggest step was ${rampSteps.maxOf { it.second }} m vs steady $fastStep m",
+            rampSteps.maxOf { it.second } <= fastStep * 1.05,
+        )
+
+        // By the end the puck rolls at the new pace.
+        steps.filter { it.first in 4.3..4.49 }.forEach { (time, step, _) ->
+            assertTrue("fast step at t=$time was $step m", step in fastStep * 0.8..fastStep * 1.2)
+        }
     }
 
     /** Absolute turn in degrees between [heading] and [expected], ignoring the wrap at 360. */

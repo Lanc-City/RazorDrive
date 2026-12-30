@@ -1,5 +1,6 @@
 package com.razor.drive.model
 
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -48,76 +49,224 @@ private const val MANEUVER_ZONE_METERS = 20.0
 private const val TURN_VERTEX_MATCH_METERS = 1.0
 
 /**
- * Computes navigation progress for [route] from the device [position].
+ * Tracks progress along one active route from a stream of fixes.
  *
- * The position is first snapped to the nearest point of the route line. The banner step is the next
- * maneuver ahead of that point, so at the start of the route it shows the first turn instead of the
- * departure step. When the route has no steps, [RouteProgress.stepIndex] is -1.
+ * The tracker is the single source of truth for guidance progress. The banner distance, step,
+ * remaining distance, and ETA, and the puck target all come from the same forward-only
+ * [traveledMeters]. Each update projects the fix onto a short window of the route around the last
+ * position: [WINDOW_BEHIND_METERS] behind to [WINDOW_AHEAD_METERS] ahead. A small penalty for
+ * distance from the anchor keeps a loop from matching a later pass. When the best match lies at
+ * the front edge of the window and is far from the fix (for example after a long gap with no
+ * fixes), the tracker searches the rest of the route forward from that edge. Progress never
+ * moves backwards.
+ *
+ * Step starts are placed sequentially on the route geometry, not summed from the step distance
+ * fields, so the banner distance stays correct even when provider step distances are rounded. The
+ * banner moves to the next step only after progress passes the maneuver by
+ * [stepAdvanceMarginMeters], so it does not flip while the driver is still in the junction.
+ *
+ * Pure Kotlin with no Android dependency. Create a new tracker for each route.
  */
-fun computeRouteProgress(route: DrivingRoute, position: GeoPoint): RouteProgress {
-    val geometry = route.geometry
-    val snapped = snapToPolyline(geometry, position)
-    val longestPossible = max(geometryLengthMeters(geometry), route.distanceMeters)
-    val traveled = snapped?.distanceAlongMeters?.coerceIn(0.0, longestPossible) ?: 0.0
-    val remainingDistance = (route.distanceMeters - traveled).coerceAtLeast(0.0)
-    val remainingDuration = if (route.distanceMeters > 0.0) {
-        route.durationSeconds * (remainingDistance / route.distanceMeters)
-    } else {
-        0.0
+class RouteProgressTracker(
+    private val route: DrivingRoute,
+    initialTraveledMeters: Double = 0.0,
+) {
+    private val geometry = route.geometry
+    private val cumulative: DoubleArray = DoubleArray(geometry.size).also { distances ->
+        for (index in 1 until geometry.size) {
+            distances[index] = distances[index - 1] + distanceMeters(geometry[index - 1], geometry[index])
+        }
     }
-    val distanceFromRoute = snapped?.metersFromLine ?: 0.0
-    val routeHeading = snapped?.bearingDegrees
-    val steps = route.steps
-    if (steps.isEmpty()) {
-        return RouteProgress(
-            stepIndex = -1,
-            distanceToStepMeters = remainingDistance,
-            remainingDistanceMeters = remainingDistance,
-            remainingDurationSeconds = remainingDuration,
-            traveledMeters = traveled,
-            distanceFromRouteMeters = distanceFromRoute,
-            routeHeadingDegrees = routeHeading,
-        )
-    }
-    if (steps.size == 1) {
-        return RouteProgress(
-            stepIndex = 0,
-            distanceToStepMeters = remainingDistance,
-            remainingDistanceMeters = remainingDistance,
-            remainingDurationSeconds = remainingDuration,
-            traveledMeters = traveled,
-            distanceFromRouteMeters = distanceFromRoute,
-            routeHeadingDegrees = routeHeading,
+    private val geometryLength: Double = cumulative.lastOrNull() ?: 0.0
+    private val longestPossible: Double = max(geometryLength, route.distanceMeters)
+    private val stepStarts: DoubleArray = placeStepStarts()
+
+    /** Distance along the route reached so far, in meters. Never decreases. */
+    var traveledMeters: Double = initialTraveledMeters.coerceIn(0.0, longestPossible)
+        private set
+
+    /**
+     * Applies one fix at [position], moving at [speedMph]. Returns the progress and the step to
+     * show in the banner after this fix.
+     */
+    fun update(position: GeoPoint, speedMph: Float = 0f): RouteProgress {
+        if (geometry.size < 2) {
+            return buildProgress(
+                traveled = traveledMeters,
+                distanceFromRoute = 0.0,
+                routeHeading = null,
+                position = position,
+                speedMph = speedMph,
+            )
+        }
+        val anchor = traveledMeters
+        val windowStart = (anchor - WINDOW_BEHIND_METERS).coerceAtLeast(0.0)
+        val windowEnd = (anchor + WINDOW_AHEAD_METERS).coerceAtMost(longestPossible)
+        var match = projectOnRange(position, windowStart, windowEnd, anchor, PROJECTION_PENALTY_PER_METER)
+        val atFrontEdge = match != null && match.alongMeters >= windowEnd - WINDOW_EDGE_EPSILON_METERS
+        if (match == null || (atFrontEdge && windowEnd < longestPossible)) {
+            // The best match sits at the front edge of the window, so the fix may lie farther along
+            // the route (for example after a gap with no fixes). Search forward only, never back
+            // behind the anchor, and keep the window match when nothing ahead is closer.
+            val ahead = projectOnRange(position, windowEnd, longestPossible, anchor, PROJECTION_PENALTY_PER_METER)
+            if (ahead != null && (match == null || ahead.distanceMeters < match.distanceMeters)) {
+                match = ahead
+            }
+        }
+        val projected = match ?: return buildProgress(traveledMeters, 0.0, null, position, speedMph)
+        if (projected.alongMeters > traveledMeters) {
+            traveledMeters = projected.alongMeters.coerceAtMost(longestPossible)
+        }
+        return buildProgress(
+            traveled = traveledMeters,
+            distanceFromRoute = projected.distanceMeters,
+            routeHeading = projected.bearingDegrees,
+            position = position,
+            speedMph = speedMph,
         )
     }
 
-    // Distance from the route origin to the start of each step.
-    val stepStarts = DoubleArray(steps.size)
-    var accumulated = 0.0
-    for (index in steps.indices) {
-        stepStarts[index] = accumulated
-        accumulated += steps[index].distanceMeters.coerceAtLeast(0.0)
+    /**
+     * Places every step at its maneuver point along the geometry, in travel order. Each step is
+     * matched at or after the previous step, so a loop never matches an earlier pass.
+     */
+    private fun placeStepStarts(): DoubleArray {
+        val steps = route.steps
+        if (steps.isEmpty()) return DoubleArray(0)
+        val starts = DoubleArray(steps.size)
+        if (geometry.size < 2) {
+            var along = 0.0
+            for (index in steps.indices) {
+                starts[index] = along.coerceAtMost(longestPossible)
+                along += steps[index].distanceMeters.coerceAtLeast(0.0)
+            }
+            return starts
+        }
+        var minimumAlong = 0.0
+        for (index in steps.indices) {
+            val placed = projectOnRange(
+                point = steps[index].location,
+                minAlong = minimumAlong,
+                maxAlong = longestPossible,
+                anchorAlong = minimumAlong,
+                penaltyPerMeter = 0.0,
+            )
+            val along = (placed?.alongMeters ?: minimumAlong).coerceIn(minimumAlong, longestPossible)
+            starts[index] = along
+            minimumAlong = along
+        }
+        return starts
     }
-    // Current step: the last step that has already started.
-    var current = 0
-    for (index in steps.indices) {
-        if (stepStarts[index] <= traveled) current = index
+
+    /**
+     * Projects [point] onto the part of the route between [minAlong] and [maxAlong]. Returns the
+     * match with the lowest cost, where cost is the distance to the line plus
+     * [penaltyPerMeter] times the distance from [anchorAlong]. Ties keep the earlier point.
+     */
+    private fun projectOnRange(
+        point: GeoPoint,
+        minAlong: Double,
+        maxAlong: Double,
+        anchorAlong: Double,
+        penaltyPerMeter: Double,
+    ): RouteMatch? {
+        if (geometry.size < 2 || maxAlong < minAlong) return null
+        val lonScale = cos(Math.toRadians(point.latitude)) * METERS_PER_DEGREE_LATITUDE
+        var best: RouteMatch? = null
+        var bestCost = Double.MAX_VALUE
+        for (index in 0 until geometry.size - 1) {
+            val segmentStart = cumulative[index]
+            val segmentEnd = cumulative[index + 1]
+            val segmentLength = segmentEnd - segmentStart
+            if (segmentLength <= 0.0) continue
+            if (segmentEnd < minAlong - SNAP_EPSILON_METERS || segmentStart > maxAlong + SNAP_EPSILON_METERS) continue
+            val start = geometry[index]
+            val end = geometry[index + 1]
+            val ax = (start.longitude - point.longitude) * lonScale
+            val ay = (start.latitude - point.latitude) * METERS_PER_DEGREE_LATITUDE
+            val bx = (end.longitude - point.longitude) * lonScale
+            val by = (end.latitude - point.latitude) * METERS_PER_DEGREE_LATITUDE
+            val dx = bx - ax
+            val dy = by - ay
+            val lengthSquared = dx * dx + dy * dy
+            val rawFraction = if (lengthSquared > 0.0) {
+                (-(ax * dx + ay * dy) / lengthSquared).coerceIn(0.0, 1.0)
+            } else {
+                0.0
+            }
+            val minFraction = ((minAlong - segmentStart) / segmentLength).coerceIn(0.0, 1.0)
+            val maxFraction = ((maxAlong - segmentStart) / segmentLength).coerceIn(0.0, 1.0)
+            val fraction = rawFraction.coerceIn(minFraction, maxFraction)
+            val along = segmentStart + fraction * segmentLength
+            val distance = hypot(ax + dx * fraction, ay + dy * fraction)
+            val cost = distance + penaltyPerMeter * abs(along - anchorAlong)
+            if (cost < bestCost - TIE_EPSILON) {
+                bestCost = cost
+                best = RouteMatch(
+                    alongMeters = along,
+                    distanceMeters = distance,
+                    bearingDegrees = bearingBetween(start, end),
+                )
+            }
+        }
+        return best
     }
-    // The banner shows the next maneuver. OSRM routes end with an "arrive" step, so the last step
-    // is the arrival itself.
-    val bannerIndex = minOf(current + 1, steps.lastIndex)
-    val maneuver = nearestManeuver(geometry, steps, current, bannerIndex, position)
-    return RouteProgress(
-        stepIndex = bannerIndex,
-        distanceToStepMeters = (stepStarts[bannerIndex] - traveled).coerceAtLeast(0.0),
-        remainingDistanceMeters = remainingDistance,
-        remainingDurationSeconds = remainingDuration,
-        traveledMeters = traveled,
-        distanceFromRouteMeters = distanceFromRoute,
-        routeHeadingDegrees = routeHeading,
-        maneuverOvershootMeters = maneuver?.overshootMeters ?: 0.0,
-        maneuverEntryHeadingDegrees = maneuver?.entryHeadingDegrees,
-        maneuverExitHeadingDegrees = maneuver?.exitHeadingDegrees,
+
+    private fun buildProgress(
+        traveled: Double,
+        distanceFromRoute: Double,
+        routeHeading: Double?,
+        position: GeoPoint,
+        speedMph: Float,
+    ): RouteProgress {
+        val remainingDistance = (route.distanceMeters - traveled).coerceAtLeast(0.0)
+        val remainingDuration = if (route.distanceMeters > 0.0) {
+            route.durationSeconds * (remainingDistance / route.distanceMeters)
+        } else {
+            0.0
+        }
+        val steps = route.steps
+        if (steps.isEmpty()) {
+            return RouteProgress(
+                stepIndex = -1,
+                distanceToStepMeters = remainingDistance,
+                remainingDistanceMeters = remainingDistance,
+                remainingDurationSeconds = remainingDuration,
+                traveledMeters = traveled,
+                distanceFromRouteMeters = distanceFromRoute,
+                routeHeadingDegrees = routeHeading,
+            )
+        }
+        val margin = stepAdvanceMarginMeters(speedMph)
+        var current = 0
+        while (current + 1 < steps.size && traveled >= stepStarts[current + 1] + margin) {
+            current++
+        }
+        val bannerIndex = if (steps.size == 1) 0 else minOf(current + 1, steps.lastIndex)
+        val distanceToStep = if (steps.size == 1) {
+            remainingDistance
+        } else {
+            (stepStarts[bannerIndex] - traveled).coerceAtLeast(0.0)
+        }
+        val maneuver = nearestManeuver(geometry, steps, current, bannerIndex, position)
+        return RouteProgress(
+            stepIndex = bannerIndex,
+            distanceToStepMeters = distanceToStep,
+            remainingDistanceMeters = remainingDistance,
+            remainingDurationSeconds = remainingDuration,
+            traveledMeters = traveled,
+            distanceFromRouteMeters = distanceFromRoute,
+            routeHeadingDegrees = routeHeading,
+            maneuverOvershootMeters = maneuver?.overshootMeters ?: 0.0,
+            maneuverEntryHeadingDegrees = maneuver?.entryHeadingDegrees,
+            maneuverExitHeadingDegrees = maneuver?.exitHeadingDegrees,
+        )
+    }
+
+    private data class RouteMatch(
+        val alongMeters: Double,
+        val distanceMeters: Double,
+        val bearingDegrees: Double?,
     )
 }
 
@@ -195,60 +344,10 @@ private fun overshootMeters(position: GeoPoint, location: GeoPoint, headingDegre
     return east * sin(heading) + north * cos(heading)
 }
 
-private data class PolylineSnap(
-    val distanceAlongMeters: Double,
-    val metersFromLine: Double,
-    val bearingDegrees: Double?,
-)
-
-private fun geometryLengthMeters(geometry: List<GeoPoint>): Double {
-    var total = 0.0
-    for (index in 0 until geometry.size - 1) {
-        total += distanceMeters(geometry[index], geometry[index + 1])
-    }
-    return total
-}
-
 private fun distanceMeters(from: GeoPoint, to: GeoPoint): Double =
     distanceMiles(from, to) * DrivingRoute.METERS_PER_MILE
 
-/** Snaps [position] to the nearest point of the polyline [geometry]. Returns null for an empty polyline. */
-private fun snapToPolyline(geometry: List<GeoPoint>, position: GeoPoint): PolylineSnap? {
-    if (geometry.isEmpty()) return null
-    if (geometry.size == 1) return PolylineSnap(0.0, distanceMeters(geometry.first(), position), null)
-    val lonScale = cos(Math.toRadians(position.latitude)) * METERS_PER_DEGREE_LATITUDE
-    var traveledBefore = 0.0
-    var best: PolylineSnap? = null
-    for (index in 0 until geometry.size - 1) {
-        val start = geometry[index]
-        val end = geometry[index + 1]
-        val segmentLength = distanceMeters(start, end)
-        // Flat coordinates in meters around [position]. Accurate at road scale.
-        val ax = (start.longitude - position.longitude) * lonScale
-        val ay = (start.latitude - position.latitude) * METERS_PER_DEGREE_LATITUDE
-        val bx = (end.longitude - position.longitude) * lonScale
-        val by = (end.latitude - position.latitude) * METERS_PER_DEGREE_LATITUDE
-        val dx = bx - ax
-        val dy = by - ay
-        val lengthSquared = dx * dx + dy * dy
-        val fraction = if (lengthSquared > 0.0) {
-            (-(ax * dx + ay * dy) / lengthSquared).coerceIn(0.0, 1.0)
-        } else {
-            0.0
-        }
-        val distanceFromLine = hypot(ax + dx * fraction, ay + dy * fraction)
-        val candidate = PolylineSnap(
-            distanceAlongMeters = traveledBefore + fraction * segmentLength,
-            metersFromLine = distanceFromLine,
-            bearingDegrees = if (segmentLength > 0.0) bearingBetween(start, end) else null,
-        )
-        if (best == null || candidate.metersFromLine < best.metersFromLine) {
-            best = candidate
-        }
-        traveledBefore += segmentLength
-    }
-    return best
-}
+private const val SNAP_EPSILON_METERS = 1e-6
 
 /** Bearing in degrees clockwise from north when leaving [from] toward [to]. */
 private fun bearingBetween(from: GeoPoint, to: GeoPoint): Double {
@@ -259,3 +358,24 @@ private fun bearingBetween(from: GeoPoint, to: GeoPoint): Double {
     val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(deltaLon)
     return normalizeBearing(Math.toDegrees(atan2(y, x)))
 }
+
+/**
+ * Distance past a maneuver point at which the banner moves to the next step, in meters. It grows
+ * with speed so the current instruction stays up while the driver crosses the junction.
+ */
+private fun stepAdvanceMarginMeters(speedMph: Float): Double {
+    val speedMetersPerSecond = speedMph.coerceAtLeast(0f) * METERS_PER_SECOND_PER_MPH
+    return (speedMetersPerSecond * STEP_ADVANCE_SECONDS)
+        .coerceIn(STEP_ADVANCE_MIN_METERS, STEP_ADVANCE_MAX_METERS)
+}
+
+// RouteProgressTracker tuning.
+private const val WINDOW_BEHIND_METERS = 60.0
+private const val WINDOW_AHEAD_METERS = 600.0
+private const val WINDOW_EDGE_EPSILON_METERS = 1e-6
+private const val PROJECTION_PENALTY_PER_METER = 0.02
+private const val STEP_ADVANCE_SECONDS = 2.5
+private const val STEP_ADVANCE_MIN_METERS = 5.0
+private const val STEP_ADVANCE_MAX_METERS = 90.0
+private const val METERS_PER_SECOND_PER_MPH = 0.44704
+private const val TIE_EPSILON = 1e-9

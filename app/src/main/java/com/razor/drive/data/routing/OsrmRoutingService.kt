@@ -3,10 +3,12 @@ package com.razor.drive.data.routing
 import com.razor.drive.data.network.JsonHttpClient
 import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.RoutePreferences
 import com.razor.drive.model.RouteStep
 import com.razor.drive.model.instructionFor
 import com.razor.drive.model.maneuverIconFor
 import com.razor.drive.model.normalizeBearing
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -28,11 +30,13 @@ interface RoutingService {
      * @param originHeadingDegrees Travel direction at [origin], in degrees clockwise from north, or
      *   null when the device has no bearing. Services may use it to choose the departure road in
      *   the driver's direction, for example when rerouting from a cross street.
+     * @param preferences Road options such as avoiding highways.
      */
     suspend fun drivingRoutes(
         origin: GeoPoint,
         destination: GeoPoint,
         originHeadingDegrees: Float? = null,
+        preferences: RoutePreferences = RoutePreferences(),
     ): List<DrivingRoute>
 }
 
@@ -50,32 +54,54 @@ class OsrmRoutingService(
         origin: GeoPoint,
         destination: GeoPoint,
         originHeadingDegrees: Float?,
+        preferences: RoutePreferences,
     ): List<DrivingRoute> = withContext(ioDispatcher) {
         val coordinates = listOf(origin, destination).joinToString(";") { point ->
             "${format(point.longitude)},${format(point.latitude)}"
         }
-        val baseRequest = "$baseUrl/route/v1/driving/$coordinates".toHttpUrl().newBuilder()
-            .addQueryParameter("alternatives", "true")
+        val base = "$baseUrl/route/v1/driving/$coordinates".toHttpUrl().newBuilder()
+            .addQueryParameter("alternatives", ALTERNATIVES)
             .addQueryParameter("overview", "full")
             .addQueryParameter("geometries", "geojson")
             .addQueryParameter("steps", "true")
-        val heading = originHeadingDegrees?.takeIf { it.isFinite() }
-        if (heading == null) {
-            OsrmResponseParser.parse(http.get(baseRequest.build()))
+            .build()
+        val excludedClasses = buildList {
+            if (preferences.avoidHighways) add("motorway")
+            if (preferences.avoidTolls) add("toll")
+            if (preferences.avoidFerries) add("ferry")
+        }
+        val excluded = if (excludedClasses.isNotEmpty()) {
+            base.newBuilder().addQueryParameter("exclude", excludedClasses.joinToString(",")).build()
         } else {
-            val bearing = normalizeBearing(heading.toDouble()).roundToInt() % 360
-            val headingRequest = baseRequest.build().newBuilder()
-                .addQueryParameter("bearings", "$bearing,$BEARING_RANGE_DEGREES;")
-                .build()
+            base
+        }
+        val heading = originHeadingDegrees?.takeIf { it.isFinite() }
+        val bearings = heading?.let {
+            val bearing = normalizeBearing(it.toDouble()).roundToInt() % 360
+            "$bearing,$BEARING_RANGE_DEGREES;"
+        }
+        // Some servers reject the bearings or exclude option. Try each reduced form in turn so
+        // rerouting keeps the origin heading and avoidance options whenever the server accepts
+        // them, and still works without the rejected option.
+        val candidates = buildList {
+            if (bearings != null) {
+                add(excluded.newBuilder().addQueryParameter("bearings", bearings).build())
+                if (excluded != base) add(base.newBuilder().addQueryParameter("bearings", bearings).build())
+            }
+            if (excluded != base) add(excluded)
+            add(base)
+        }.distinct()
+        var lastError: Exception? = null
+        for (url in candidates) {
             try {
-                OsrmResponseParser.parse(http.get(headingRequest))
+                return@withContext OsrmResponseParser.parse(http.get(url))
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
-                // Some servers reject the bearings option. Rerouting must still work without it.
-                OsrmResponseParser.parse(http.get(baseRequest.build()))
+            } catch (error: Exception) {
+                lastError = error
             }
         }
+        throw lastError ?: IOException("OSRM request failed")
     }
 
     private fun format(value: Double): String = String.format(Locale.US, "%.6f", value)
@@ -83,6 +109,9 @@ class OsrmRoutingService(
     private companion object {
         /** Degrees on each side of the origin heading that OSRM may use to snap the departure road. */
         const val BEARING_RANGE_DEGREES = 60
+
+        /** Asks OSRM for up to two alternatives (primary plus two), the same as Valhalla. */
+        const val ALTERNATIVES = "2"
     }
 }
 

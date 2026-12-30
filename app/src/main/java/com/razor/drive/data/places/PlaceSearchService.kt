@@ -70,6 +70,7 @@ class NominatimPlaceSearchService(
                 .addQueryParameter("q", query)
                 .addQueryParameter("format", "jsonv2")
                 .addQueryParameter("addressdetails", "1")
+                .addQueryParameter("extratags", "1")
                 .addQueryParameter("limit", limit.toString())
                 .addQueryParameter("accept-language", "en")
                 .addQueryParameter("lat", formatCoordinate(bias.latitude))

@@ -6,10 +6,12 @@ import com.razor.drive.data.alerts.DeFlockCameraRepository
 import com.razor.drive.data.alerts.RoadAlertRepository
 import com.razor.drive.data.location.LocationFix
 import com.razor.drive.data.location.LocationSource
+import com.razor.drive.data.places.PlaceDetailsRepository
 import com.razor.drive.data.places.PlaceSearchService
 import com.razor.drive.data.places.SavedPlacesRepository
 import com.razor.drive.data.roads.SpeedLimitRepository
 import com.razor.drive.data.routing.RoutingService
+import com.razor.drive.data.routing.TrafficRouteSource
 import com.razor.drive.data.voice.AlertVoice
 import com.razor.drive.data.voice.NavigationVoice
 import com.razor.drive.model.AlertDistance
@@ -25,9 +27,12 @@ import com.razor.drive.model.PlaceShortcut
 import com.razor.drive.model.PlaceType
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.RoutePreferences
 import com.razor.drive.model.RouteStep
 import com.razor.drive.model.SavedPlaces
+import com.razor.drive.model.TrafficCorridor
 import com.razor.drive.model.mergeRecent
+import com.razor.drive.model.updateSavedPlaces
 import com.razor.drive.model.SearchProvider
 import kotlinx.coroutines.CancellationException
 import com.razor.drive.model.ThemeMode
@@ -72,6 +77,7 @@ class FakeRoutingService(
 ) : RoutingService {
     val calls = mutableListOf<Pair<GeoPoint, GeoPoint>>()
     val originHeadings = mutableListOf<Float?>()
+    val routePreferences = mutableListOf<RoutePreferences>()
 
     /** Optional hook to hold a route request in flight, so tests can check the UI while it runs. */
     var beforeReturn: (suspend () -> Unit)? = null
@@ -83,9 +89,11 @@ class FakeRoutingService(
         origin: GeoPoint,
         destination: GeoPoint,
         originHeadingDegrees: Float?,
+        preferences: RoutePreferences,
     ): List<DrivingRoute> {
         calls += origin to destination
         originHeadings += originHeadingDegrees
+        routePreferences += preferences
         try {
             beforeReturn?.invoke()
         } catch (error: CancellationException) {
@@ -93,6 +101,24 @@ class FakeRoutingService(
         }
         error?.let { throw it }
         return routes
+    }
+}
+
+/** In-memory [TrafficRouteSource] that records calls and returns preset corridors or throws. */
+class FakeTrafficRouteSource(
+    var corridors: List<TrafficCorridor> = emptyList(),
+    var error: Exception? = null,
+) : TrafficRouteSource {
+    val calls = mutableListOf<Triple<GeoPoint, GeoPoint, RoutePreferences>>()
+
+    override suspend fun corridors(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        preferences: RoutePreferences,
+    ): List<TrafficCorridor> {
+        calls += Triple(origin, destination, preferences)
+        error?.let { throw it }
+        return corridors
     }
 }
 
@@ -215,6 +241,28 @@ class FakeSavedPlacesRepository(initial: SavedPlaces = SavedPlaces()) : SavedPla
             PlaceShortcut.HOME -> current.copy(home = place)
             PlaceShortcut.WORK -> current.copy(work = place)
         }
+    }
+
+    override suspend fun setSaved(place: PlaceResult, saved: Boolean) {
+        val current = savedPlaces.value
+        savedPlaces.value = current.copy(saved = updateSavedPlaces(current.saved, place, saved))
+    }
+}
+
+/** In-memory [PlaceDetailsRepository] that returns a preset enriched place and records calls. */
+class FakePlaceDetailsRepository(
+    var enriched: ((PlaceResult) -> PlaceResult)? = null,
+    var needs: (PlaceResult) -> Boolean = { false },
+) : PlaceDetailsRepository {
+    val calls = mutableListOf<PlaceResult>()
+    var beforeReturn: (suspend () -> Unit)? = null
+
+    override fun needsDetails(place: PlaceResult): Boolean = needs(place)
+
+    override suspend fun enrich(place: PlaceResult): PlaceResult {
+        calls += place
+        beforeReturn?.invoke()
+        return enriched?.invoke(place) ?: place
     }
 }
 

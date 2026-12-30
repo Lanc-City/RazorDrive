@@ -31,10 +31,12 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.RazorDrive">
 
+        <!-- Rotation and theme changes keep the activity, map, and active trip alive. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|fontScale|density"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

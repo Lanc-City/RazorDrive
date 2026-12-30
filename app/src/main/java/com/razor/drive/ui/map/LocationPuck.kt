@@ -17,9 +17,12 @@ data class LocationPuckPalette(
  *
  * @property location Latest real device location.
  * @property palette Colors that follow the active theme.
+ * @property forceHeading True during active guidance: the heading arrow stays visible from the
+ *   route direction even at low glide speed, so it does not blink off at stops or every fix.
  */
 @Immutable
 data class LocationPuckState(
     val location: UserLocation,
     val palette: LocationPuckPalette,
+    val forceHeading: Boolean = false,
 )

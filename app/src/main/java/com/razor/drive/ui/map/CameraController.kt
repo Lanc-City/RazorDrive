@@ -270,7 +270,9 @@ class CameraController(val tuning: CameraTuning = CameraTuning()) {
         }
         val freeDriveBegan = !state.isNavigating && drivingAtSpeed && !wasDrivingAtSpeed
         val navigationBegan = state.isNavigating && !previous.isNavigating
-        val reengage = freeDriveBegan || navigationBegan
+        // Active guidance never keeps a route overview: the camera always follows the puck.
+        val overviewDuringNavigation = state.isNavigating && isOverview
+        val reengage = freeDriveBegan || navigationBegan || overviewDuringNavigation
         val changedFollow = reengage && (!isFollowing || isOverview)
         if (reengage) {
             isFollowing = true

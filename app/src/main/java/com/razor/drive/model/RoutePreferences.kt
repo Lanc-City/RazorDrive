@@ -5,11 +5,24 @@ import java.util.Locale
 /**
  * Road preferences the driver sets on the route preview sheet.
  *
- * @property avoidHighways True to prefer a route that stays off motorway-style highways.
+ * @property avoidHighways True to ask for and prefer a route that stays off motorway-style
+ *   highways.
+ * @property avoidTolls True to ask for a route that avoids toll roads.
+ * @property avoidFerries True to ask for a route that avoids ferries.
  */
 data class RoutePreferences(
     val avoidHighways: Boolean = false,
-)
+    val avoidTolls: Boolean = false,
+    val avoidFerries: Boolean = false,
+) {
+    /** True when at least one road type is set to be avoided. */
+    val avoidsAnything: Boolean
+        get() = avoidHighways || avoidTolls || avoidFerries
+
+    /** Number of avoided road types, used for the "Avoid" pill badge. */
+    val avoidCount: Int
+        get() = listOf(avoidHighways, avoidTolls, avoidFerries).count { it }
+}
 
 /**
  * True when this step runs on a motorway-style highway: an interstate, a freeway, an expressway,
@@ -26,18 +39,32 @@ fun RouteStep.isHighwayStep(): Boolean {
 /** True when any step of the route runs on a motorway-style highway. */
 fun DrivingRoute.usesHighways(): Boolean = steps.any { it.isHighwayStep() }
 
+/** True when the route carries a toll notice from its traffic corridor or turn engine. */
+fun DrivingRoute.usesTollRoads(): Boolean = restrictions.any { it.isToll }
+
 /**
  * Picks the route to highlight for [preferences] among the routes returned fastest first.
  *
  * With "Avoid highways" on, the fastest route that stays off highways wins. When every route uses
- * a highway, the fastest route is kept. OSRM's public server does not compute avoided routes, so
- * the choice is made among the route options it returned.
+ * a highway, the fastest route is kept. With "Avoid tolls" on, a route with a toll notice is
+ * passed over when another route on screen has no toll notice. Google and Valhalla compute
+ * avoided routes on request. The public OSRM demo rejects exclude flags, so OSRM falls back to
+ * its base route; the merged options still keep the avoided routes from the other sources.
+ * Ferries are passed to the route providers, which honor them when they can.
  */
 fun preferredRoute(routes: List<DrivingRoute>, preferences: RoutePreferences): DrivingRoute? {
     if (routes.isEmpty()) return null
-    val fastest = routes.first()
-    if (!preferences.avoidHighways) return fastest
-    return routes.firstOrNull { !it.usesHighways() } ?: fastest
+    if (!preferences.avoidsAnything) return routes.first()
+    var candidates = routes
+    if (preferences.avoidHighways) {
+        val withoutHighways = candidates.filter { !it.usesHighways() }
+        if (withoutHighways.isNotEmpty()) candidates = withoutHighways
+    }
+    if (preferences.avoidTolls) {
+        val withoutTolls = candidates.filter { !it.usesTollRoads() }
+        if (withoutTolls.isNotEmpty()) candidates = withoutTolls
+    }
+    return candidates.first()
 }
 
 /** True when [preferences] ask for no highways and at least one returned route can honor that. */

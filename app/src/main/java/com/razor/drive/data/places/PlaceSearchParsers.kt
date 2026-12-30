@@ -59,12 +59,12 @@ internal fun placeTypeFor(category: String, type: String): PlaceType {
 }
 
 /** Joins address parts into a short subtitle, skipping blanks and parts that repeat the place name. */
-private fun subtitleFrom(parts: List<String>, name: String): String =
+private fun subtitleFrom(parts: List<String>, name: String, limit: Int = SUBTITLE_PART_LIMIT): String =
     parts.asSequence()
         .map { it.trim() }
         .filter { it.isNotEmpty() && !it.equals(name, ignoreCase = true) }
         .distinctBy { it.lowercase(Locale.US) }
-        .take(SUBTITLE_PART_LIMIT)
+        .take(limit)
         .joinToString(", ")
 
 /** Parses a Photon `/api/` GeoJSON FeatureCollection response. */
@@ -104,9 +104,12 @@ object PhotonResponseParser {
 
         val coordinate = GeoPoint(latitude = latitude, longitude = longitude)
         val osmId = properties.text("osm_id")
-        val protoId = listOf("photon", properties.text("osm_type"), osmId)
+        val osmType = properties.text("osm_type").uppercase(Locale.US)
+        val protoId = listOf("photon", osmType, osmId)
             .filter { it.isNotEmpty() }
             .joinToString(":")
+        val postcode = properties.text("postcode")
+        val fullAddress = subtitleFrom(listOf(street, locality, city, state, postcode, country), name, limit = 8)
         return PlaceResult(
             id = if (protoId == "photon") "photon:$latitude,$longitude" else protoId,
             name = name,
@@ -114,6 +117,8 @@ object PhotonResponseParser {
             coordinate = coordinate,
             type = placeTypeFor(properties.text("osm_key"), properties.text("osm_value")),
             distanceMiles = distanceMiles(bias, coordinate),
+            fullAddress = fullAddress,
+            osmRef = if (osmType.isNotEmpty() && osmId.isNotEmpty()) "$osmType$osmId" else "",
         )
     }
 }
@@ -159,6 +164,18 @@ object NominatimResponseParser {
         }
         val coordinate = GeoPoint(latitude = latitude, longitude = longitude)
         val placeId = item.optString("place_id").trim()
+        val extraTags = item.optJSONObject("extratags")
+        val rawOsmType = item.optString("osm_type").trim().lowercase(Locale.US)
+        val osmType = when (rawOsmType.firstOrNull()) {
+            'n' -> "N"
+            'w' -> "W"
+            'r' -> "R"
+            else -> ""
+        }
+        val osmId = item.optString("osm_id").trim()
+        val phone = extraTags?.text("phone").orEmpty().ifEmpty { extraTags?.text("contact:phone").orEmpty() }
+        val website = extraTags?.text("website").orEmpty().ifEmpty { extraTags?.text("contact:website").orEmpty() }
+        val rawHours = extraTags?.text("opening_hours").orEmpty()
         return PlaceResult(
             id = if (placeId.isEmpty()) "nominatim:$latitude,$longitude" else "nominatim:$placeId",
             name = name,
@@ -166,6 +183,13 @@ object NominatimResponseParser {
             coordinate = coordinate,
             type = placeTypeFor(item.optString("category"), item.optString("type")),
             distanceMiles = distanceMiles(bias, coordinate),
+            fullAddress = subtitleFrom(displayName.split(',').map { it.trim() }, name, limit = 10)
+                .ifEmpty { subtitleFrom(parts, name, limit = 10) },
+            categoryLabel = item.optString("type").trim().replace('_', ' '),
+            phone = phone,
+            website = website,
+            openingHours = if (rawHours.isNotEmpty()) parseOsmOpeningHours(rawHours) else null,
+            osmRef = if (osmType.isNotEmpty() && osmId.isNotEmpty()) "$osmType$osmId" else "",
         )
     }
 

@@ -1,6 +1,5 @@
 package com.razor.drive.ui.search
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -13,18 +12,23 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -32,20 +36,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.razor.drive.R
-import com.razor.drive.model.DrivingRoute
+import com.razor.drive.model.RoadRestriction
+import com.razor.drive.model.RoutePreferences
 import com.razor.drive.model.hasRouteAvoidingHighways
-import com.razor.drive.model.usesHighways
 
 /** Height of the route preview sheet content above the navigation bar when routes are ready. */
 val ROUTE_PREVIEW_SHEET_HEIGHT = 356.dp
@@ -53,26 +61,31 @@ val ROUTE_PREVIEW_SHEET_HEIGHT = 356.dp
 /** Shorter height of the route preview sheet while routes load or after a failure. */
 val ROUTE_PREVIEW_SHEET_COMPACT_HEIGHT = 176.dp
 
-/** Highest number of route options shown side by side in the sheet. */
-private const val MAX_ROUTE_OPTIONS = 3
+/** Warm text and icon color for restrictions that are not full road closures. */
+private val RESTRICTION_NOTICE_COLOR = Color(0xFFFFC857)
+
+/** Orange text and icon color for toll road notices. */
+private val TOLL_NOTICE_COLOR = Color(0xFFFFB74D)
 
 /**
- * Dark, Waze-style bottom sheet of the multi-route preview.
+ * Dark, Waze-style bottom sheet of the multi-route preview (step 2 of the destination flow).
  *
  * While routes load it shows the destination and a spinner, and on failure the error with a retry
  * button. When routes are ready it shows the selected route's travel time and distance, the
  * destination, the main roads it uses ("Via …"), and a status line: "Best route", "Alternative
- * route", "Avoids highways", or "No route avoids highways". Below that sit one chip per route
- * option with its time and distance (the fastest chip carries the "Best" tag), an "Avoid highways"
- * toggle, and the primary "Go now" button that starts turn-by-turn guidance. The bottom line names
- * the routing data source.
+ * route", "Avoids highways", or "No route avoids highways". Road closure, toll, and restriction
+ * notices from the selected route appear below the status in red for closures, orange for tolls,
+ * and amber for other restrictions; the notice list scrolls when it is long. Route callout pills on the
+ * map select the active route. Below the notices sits an "Avoid" pill that opens a menu for tolls, highways,
+ * and ferries; changing an option requests routes again. The primary "Go now" button starts
+ * turn-by-turn guidance. The bottom line names the routing data source.
  *
  * The sheet is dark whatever the app theme is, like the "Where to?" sheet. It consumes taps, so a
  * touch on the sheet never reaches the map below.
  *
  * @param state Current route preview state.
  * @param onSelectRoute Called with the id of the route the user picks.
- * @param onAvoidHighwaysChanged Called with the new "Avoid highways" setting.
+ * @param onPreferencesChanged Called with the changed Avoid options.
  * @param onRetry Called when the user retries a failed request.
  * @param onStart Called when the user taps "Go now" to start navigation on the selected route.
  */
@@ -80,7 +93,7 @@ private const val MAX_ROUTE_OPTIONS = 3
 fun RoutePreviewSheet(
     state: RouteUiState,
     onSelectRoute: (String) -> Unit,
-    onAvoidHighwaysChanged: (Boolean) -> Unit,
+    onPreferencesChanged: (RoutePreferences) -> Unit,
     onRetry: () -> Unit,
     onStart: () -> Unit,
     modifier: Modifier = Modifier,
@@ -118,8 +131,7 @@ fun RoutePreviewSheet(
                     is RouteUiState.Failed -> PreviewFailure(state, onRetry)
                     is RouteUiState.Ready -> PreviewReady(
                         state = state,
-                        onSelectRoute = onSelectRoute,
-                        onAvoidHighwaysChanged = onAvoidHighwaysChanged,
+                        onPreferencesChanged = onPreferencesChanged,
                         onStart = onStart,
                     )
                 }
@@ -198,15 +210,15 @@ private fun PreviewFailure(state: RouteUiState.Failed, onRetry: () -> Unit) {
 @Composable
 private fun ColumnScope.PreviewReady(
     state: RouteUiState.Ready,
-    onSelectRoute: (String) -> Unit,
-    onAvoidHighwaysChanged: (Boolean) -> Unit,
+    onPreferencesChanged: (RoutePreferences) -> Unit,
     onStart: () -> Unit,
 ) {
     val preview = state.preview
     val selected = preview.selectedRoute
     val fastest = preview.routes.first()
-    val avoidHighways = state.preferences.avoidHighways
-    val canAvoidHighways = hasRouteAvoidingHighways(preview.routes, state.preferences)
+    val preferences = state.preferences
+    val avoidHighways = preferences.avoidHighways
+    val canAvoidHighways = hasRouteAvoidingHighways(preview.routes, preferences)
     val statusRes = when {
         avoidHighways && !canAvoidHighways -> R.string.route_no_avoid_highways
         selected.id == fastest.id -> R.string.route_best
@@ -263,44 +275,19 @@ private fun ColumnScope.PreviewReady(
         modifier = Modifier.padding(top = 2.dp),
     )
 
-    val options = preview.routes.take(MAX_ROUTE_OPTIONS)
-    if (options.size > 1) {
-        Spacer(Modifier.height(10.dp))
-        Row(
+    val notices = selected.restrictions.filter { it.text.isNotBlank() }
+    if (notices.isNotEmpty()) {
+        Spacer(Modifier.height(6.dp))
+        RouteNotices(
+            restrictions = notices,
             modifier = Modifier
                 .fillMaxWidth()
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            options.forEach { route ->
-                RouteOption(
-                    route = route,
-                    selected = route.id == selected.id,
-                    best = route.id == fastest.id,
-                    onClick = { onSelectRoute(route.id) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
+                .heightIn(max = 60.dp),
+        )
     }
 
-    Spacer(Modifier.height(8.dp))
-    FilterChip(
-        selected = avoidHighways,
-        onClick = { onAvoidHighwaysChanged(!avoidHighways) },
-        label = { Text(text = stringResource(R.string.route_avoid_highways)) },
-        leadingIcon = if (avoidHighways) {
-            {
-                Icon(
-                    imageVector = Icons.Filled.Check,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        } else {
-            null
-        },
-    )
+    Spacer(Modifier.height(if (notices.isEmpty()) 10.dp else 6.dp))
+    AvoidOptionsPill(preferences = preferences, onPreferencesChanged = onPreferencesChanged)
 
     Spacer(Modifier.weight(1f))
     Button(
@@ -326,50 +313,147 @@ private fun ColumnScope.PreviewReady(
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
-        maxLines = 1,
-        modifier = Modifier.fillMaxWidth(),
+        maxLines = 2,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
     )
 }
 
+/** Closure, toll, and restriction notices for the selected route, colored by notice kind. */
 @Composable
-private fun RouteOption(
-    route: DrivingRoute,
-    selected: Boolean,
-    best: Boolean,
-    onClick: () -> Unit,
+private fun RouteNotices(
+    restrictions: List<RoadRestriction>,
     modifier: Modifier = Modifier,
 ) {
-    val colorScheme = MaterialTheme.colorScheme
-    Surface(
-        modifier = modifier.selectable(selected = selected, onClick = onClick, role = Role.RadioButton),
-        shape = RoundedCornerShape(16.dp),
-        color = if (selected) colorScheme.primaryContainer else colorScheme.surfaceContainerHigh,
-        contentColor = if (selected) colorScheme.onPrimaryContainer else colorScheme.onSurface,
-        border = BorderStroke(
-            width = if (selected) 2.dp else 1.dp,
-            color = if (selected) colorScheme.primary else colorScheme.outlineVariant,
-        ),
+    Column(
+        modifier = modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+        restrictions.forEach { restriction ->
+            val color = when {
+                restriction.isClosure -> MaterialTheme.colorScheme.error
+                restriction.isToll -> TOLL_NOTICE_COLOR
+                else -> RESTRICTION_NOTICE_COLOR
+            }
+            val label = when {
+                restriction.isClosure -> R.string.route_notice_closure
+                restriction.isToll -> R.string.route_notice_toll
+                else -> R.string.route_notice_restriction
+            }
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    imageVector = Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = color,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(15.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(label, restriction.text),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = color,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** "Avoid" pill that opens a small menu with Tolls, Highways, and Ferries switches. */
+@Composable
+private fun AvoidOptionsPill(
+    preferences: RoutePreferences,
+    onPreferencesChanged: (RoutePreferences) -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(
+            selected = preferences.avoidsAnything,
+            onClick = { menuOpen = true },
+            label = {
+                Text(
+                    text = if (preferences.avoidCount > 0) {
+                        stringResource(R.string.route_avoid_count, preferences.avoidCount)
+                    } else {
+                        stringResource(R.string.route_avoid)
+                    },
+                )
+            },
+            leadingIcon = if (preferences.avoidsAnything) {
+                {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            } else {
+                null
+            },
+            trailingIcon = {
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+        )
+        DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
         ) {
-            Text(
-                text = formatDuration(route.durationSeconds),
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = if (best) {
-                    stringResource(R.string.route_best_with_distance, formatMiles(route.distanceMiles))
-                } else {
-                    formatMiles(route.distanceMiles)
+            AvoidMenuItem(
+                label = stringResource(R.string.route_avoid_tolls),
+                checked = preferences.avoidTolls,
+                onToggle = {
+                    menuOpen = false
+                    onPreferencesChanged(preferences.copy(avoidTolls = !preferences.avoidTolls))
                 },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (best) colorScheme.primary else colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            )
+            AvoidMenuItem(
+                label = stringResource(R.string.route_avoid_highways),
+                checked = preferences.avoidHighways,
+                onToggle = {
+                    menuOpen = false
+                    onPreferencesChanged(preferences.copy(avoidHighways = !preferences.avoidHighways))
+                },
+            )
+            AvoidMenuItem(
+                label = stringResource(R.string.route_avoid_ferries),
+                checked = preferences.avoidFerries,
+                onToggle = {
+                    menuOpen = false
+                    onPreferencesChanged(preferences.copy(avoidFerries = !preferences.avoidFerries))
+                },
             )
         }
     }
+}
+
+@Composable
+private fun AvoidMenuItem(
+    label: String,
+    checked: Boolean,
+    onToggle: () -> Unit,
+) {
+    DropdownMenuItem(
+        text = { Text(text = label) },
+        trailingIcon = if (checked) {
+            {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = stringResource(R.string.route_avoid_selected),
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        } else {
+            null
+        },
+        onClick = onToggle,
+    )
 }

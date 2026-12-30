@@ -2,6 +2,7 @@ package com.razor.drive.data.routing
 
 import com.razor.drive.data.network.JsonHttpClient
 import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.RoutePreferences
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -61,7 +62,7 @@ class OsrmRoutingServiceTest {
         assertEquals(1, routes.size)
         val url = requested.single()
         assertNull("no heading means no bearings option", url.queryParameter("bearings"))
-        assertEquals("true", url.queryParameter("alternatives"))
+        assertEquals("asks for up to two alternatives", "2", url.queryParameter("alternatives"))
         assertEquals("full", url.queryParameter("overview"))
         assertEquals("geojson", url.queryParameter("geometries"))
         assertEquals("true", url.queryParameter("steps"))
@@ -105,6 +106,64 @@ class OsrmRoutingServiceTest {
         assertEquals(2, requested.size)
         assertEquals("90,60;", requested[0].queryParameter("bearings"))
         assertNull(requested[1].queryParameter("bearings"))
+    }
+
+    @Test
+    fun routeRequest_withAvoidHighways_sendsMotorwayExcludeAndRetriesWithoutItWhenRejected() = runTest {
+        val requested = mutableListOf<okhttp3.HttpUrl>()
+        val service = service(
+            interceptor = { chain ->
+                val url = chain.request().url
+                requested += url
+                if (url.queryParameter("exclude") != null) {
+                    // The public OSRM demo rejects the motorway exclusion option.
+                    jsonResponse(chain.request(), 400, """{"code":"InvalidOptions","message":"Unsupported option"}""")
+                } else {
+                    jsonResponse(chain.request(), 200, okBody)
+                }
+            },
+        )
+
+        val routes = service.drivingRoutes(
+            origin = origin,
+            destination = destination,
+            preferences = RoutePreferences(avoidHighways = true, avoidTolls = true, avoidFerries = true),
+        )
+
+        assertEquals("routing still works when exclude is rejected", 1, routes.size)
+        assertEquals(2, requested.size)
+        assertEquals("motorway,toll,ferry", requested[0].queryParameter("exclude"))
+        assertNull(requested[1].queryParameter("exclude"))
+    }
+
+    @Test
+    fun routeRequest_withHeadingAndAvoidOptions_keepsHeadingWhenExcludeIsRejected() = runTest {
+        val requested = mutableListOf<okhttp3.HttpUrl>()
+        val service = service(
+            interceptor = { chain ->
+                val url = chain.request().url
+                requested += url
+                if (url.queryParameter("exclude") != null) {
+                    jsonResponse(chain.request(), 400, """{"code":"InvalidValue","message":"Exclude flag combination is not supported."}""")
+                } else {
+                    jsonResponse(chain.request(), 200, okBody)
+                }
+            },
+        )
+
+        val routes = service.drivingRoutes(
+            origin = origin,
+            destination = destination,
+            originHeadingDegrees = 90f,
+            preferences = RoutePreferences(avoidHighways = true, avoidTolls = true),
+        )
+
+        assertEquals(1, routes.size)
+        assertEquals(2, requested.size)
+        assertEquals("motorway,toll", requested[0].queryParameter("exclude"))
+        assertEquals("90,60;", requested[0].queryParameter("bearings"))
+        assertNull(requested[1].queryParameter("exclude"))
+        assertEquals("reroute keeps its origin heading when exclude is rejected", "90,60;", requested[1].queryParameter("bearings"))
     }
 
     @Test

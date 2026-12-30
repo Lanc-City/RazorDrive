@@ -6,6 +6,7 @@ import com.razor.drive.model.CameraPose
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.approach
 import com.razor.drive.model.isCloseTo
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import org.maplibre.android.camera.CameraPosition
@@ -24,7 +25,8 @@ import org.maplibre.android.maps.MapLibreMap
  * [drivingViewportPadding], so the camera target (the location puck) rests low on the screen at
  * [CameraTuning.drivingAnchorFraction] of its height and slightly left of center. The road ahead
  * fills the upper and middle screen, clear of the trip bar and the bottom-right speed HUD. Browsing
- * and route overviews use the plain center.
+ * and route overviews use the plain center. A padding change is eased with the same smoothing as
+ * the camera pose, so switching from a route overview into active guidance does not jump the map.
  */
 class MapCameraAnimator(
     private val map: MapLibreMap,
@@ -39,6 +41,8 @@ class MapCameraAnimator(
     private var lastFrameNanos: Long = 0L
     private var running: Boolean = false
     private var appliedPadding: IntArray = intArrayOf(0, 0, 0, 0)
+    private var targetPadding: IntArray = intArrayOf(0, 0, 0, 0)
+    private var currentPadding: DoubleArray = DoubleArray(4)
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos -> onFrame(frameTimeNanos) }
 
@@ -50,6 +54,9 @@ class MapCameraAnimator(
 
     /** Call after the map view mode or Auto zoom setting changes. */
     fun onCameraSettingsChanged() = retarget()
+
+    /** Call when the map view changes size, so the driving viewport padding is recalculated. */
+    fun onViewportChanged() = retarget()
 
     /**
      * Call after [CameraController.showOverview] set a new overview pose. The camera animates to the
@@ -83,6 +90,9 @@ class MapCameraAnimator(
         current = pose
         target = pose
         lastTransitionId = controller.transitionId
+        targetPadding = desiredViewportPadding()
+        for (index in 0 until PADDING_SIDES) currentPadding[index] = targetPadding[index].toDouble()
+        applyPadding(targetPadding.copyOf())
     }
 
     /** Stops the frame loop. Call before the MapView is destroyed. */
@@ -97,10 +107,11 @@ class MapCameraAnimator(
         } else {
             controller.tuning.followTimeConstantSeconds
         }
-        applyViewportPadding()
+        targetPadding = desiredViewportPadding()
         if (running) return
-        if (current.isCloseTo(target)) {
+        if (poseSettled(current) && paddingSettled()) {
             current = target
+            snapPadding()
             return
         }
         lastFrameNanos = 0L
@@ -121,12 +132,14 @@ class MapCameraAnimator(
 
         val alpha = (1.0 - exp(-dtSeconds / timeConstantSeconds)).toFloat()
         current = current.approach(target, alpha)
-        val arrived = current.isCloseTo(target)
-        val pose = if (arrived) target else current
+        val poseArrived = poseSettled(current)
+        val pose = if (poseArrived) target else current
         current = pose
+        val paddingArrived = approachPadding(alpha.toDouble())
+        applyPadding(currentPaddingInts())
         map.moveCamera(CameraUpdateFactory.newCameraPosition(pose.toMapLibre()))
 
-        if (arrived) {
+        if (poseArrived && paddingArrived) {
             running = false
         } else {
             running = true
@@ -135,13 +148,25 @@ class MapCameraAnimator(
     }
 
     /**
-     * Pads the viewport in the driving view so the camera target (the puck) sits low on the screen
-     * and left of the bottom-right speed HUD: top padding moves the target down and right padding
-     * moves it left. Any other view keeps zero padding, so the target stays in the middle of the map.
+     * True when [pose] has reached [target] closely enough to stop animating. The thresholds are
+     * much tighter than [isCloseTo] defaults: at low speed the puck moves only a few centimeters
+     * per frame, and the looser default would snap the camera forward in small steps instead of
+     * easing after the puck.
      */
-    @Suppress("DEPRECATION") // MapLibre 13 still ships only this int-based setPadding; it has no replacement yet.
-    private fun applyViewportPadding() {
-        val padding = if (controller.anchorsPuck) {
+    private fun poseSettled(pose: CameraPose): Boolean = pose.isCloseTo(
+        target,
+        positionEpsilon = POSITION_SETTLE_DEGREES,
+        zoomEpsilon = ZOOM_SETTLE_EPSILON,
+        angleEpsilon = ANGLE_SETTLE_DEGREES,
+    )
+
+    /**
+     * Viewport padding for the current camera mode: top and right padding in the driving view so
+     * the puck sits low and left of the bottom-right speed HUD, and zero elsewhere so the target
+     * stays in the middle of the map.
+     */
+    private fun desiredViewportPadding(): IntArray =
+        if (controller.anchorsPuck) {
             drivingViewportPadding(
                 widthPx = map.width.roundToInt(),
                 heightPx = map.height.roundToInt(),
@@ -150,8 +175,43 @@ class MapCameraAnimator(
         } else {
             intArrayOf(0, 0, 0, 0)
         }
+
+    /** Eases the current padding toward [targetPadding] by [alpha]. Returns true when settled. */
+    private fun approachPadding(alpha: Double): Boolean {
+        var arrived = true
+        for (index in 0 until PADDING_SIDES) {
+            val goal = targetPadding[index].toDouble()
+            val next = currentPadding[index] + (goal - currentPadding[index]) * alpha
+            if (abs(goal - next) < PADDING_SETTLE_PX) {
+                currentPadding[index] = goal
+            } else {
+                currentPadding[index] = next
+                arrived = false
+            }
+        }
+        return arrived
+    }
+
+    private fun currentPaddingInts(): IntArray =
+        IntArray(PADDING_SIDES) { index -> currentPadding[index].roundToInt().coerceAtLeast(0) }
+
+    private fun paddingSettled(): Boolean {
+        if (!appliedPadding.contentEquals(targetPadding)) return false
+        for (index in 0 until PADDING_SIDES) {
+            if (currentPadding[index] != targetPadding[index].toDouble()) return false
+        }
+        return true
+    }
+
+    private fun snapPadding() {
+        for (index in 0 until PADDING_SIDES) currentPadding[index] = targetPadding[index].toDouble()
+        applyPadding(targetPadding.copyOf())
+    }
+
+    @Suppress("DEPRECATION") // MapLibre 13 still ships only this int-based setPadding; it has no replacement yet.
+    private fun applyPadding(padding: IntArray) {
         if (padding.contentEquals(appliedPadding)) return
-        appliedPadding = padding
+        appliedPadding = padding.copyOf()
         map.setPadding(padding[0], padding[1], padding[2], padding[3])
     }
 
@@ -165,7 +225,13 @@ class MapCameraAnimator(
         const val NANOS_PER_SECOND = 1_000_000_000.0
         const val DEFAULT_FIRST_FRAME_SECONDS = 0.008
         const val MIN_FRAME_SECONDS = 0.001
-        const val MAX_FRAME_SECONDS = 0.1
+        // Large enough for a slow frame, so the camera keeps its full motion and does not step.
+        const val MAX_FRAME_SECONDS = 0.25
+        const val POSITION_SETTLE_DEGREES = 1e-7
+        const val ZOOM_SETTLE_EPSILON = 1e-5
+        const val ANGLE_SETTLE_DEGREES = 0.005
+        const val PADDING_SIDES = 4
+        const val PADDING_SETTLE_PX = 0.5
     }
 }
 

@@ -85,7 +85,7 @@ enum class RouteFailure {
     /** The routing service could not be reached or gave an invalid answer. */
     NETWORK,
 
-    /** OSRM found no driving route between the two points. */
+    /** The routing services found no driving route between the two points. */
     NO_ROUTE,
 }
 
@@ -114,17 +114,35 @@ sealed interface RouteUiState {
 }
 
 /**
+ * Place details sheet state for the selected search result, shown before routes are requested.
+ *
+ * @property place The selected place, updated with extra details when they arrive.
+ * @property isLoadingDetails True while phone, website, or opening hours are being loaded.
+ */
+data class PlaceDetailsUiState(
+    val place: PlaceResult,
+    val isLoadingDetails: Boolean = false,
+)
+
+/**
  * Live state of active turn-by-turn navigation. A null navigation state means the app is idle.
  *
  * @property destinationName Name of the destination place.
- * @property step Next maneuver to show in the instruction banner, or null when the route has no steps.
+ * @property step Next maneuver to show in the instruction banner, or null when the route has no
+ *   steps or while a reroute is in progress. During a reroute the previous route's step is locked
+ *   out (null) and [distanceToStepMeters] is 0, so no stale maneuver is shown.
  * @property distanceToStepMeters Distance from the current position to [step].
  * @property remainingDistanceMeters Distance left to the destination along the route.
  * @property remainingDurationSeconds Estimated time left to the destination.
  * @property etaEpochMillis Expected arrival time, as epoch milliseconds.
  * @property isOffRoute True after the driver has left the active route. The map puck then follows
  *   the real fixes instead of the old route line, and a new route is requested from the current
- *   position and heading. The old distance, ETA, and instruction stay until the new route arrives.
+ *   position and heading. The old remaining distance and ETA stay until the new route arrives,
+ *   while [step] is null so the previous route's maneuver is suppressed. When the new route
+ *   arrives, [step] and the distances come from the newest fix snapped onto that route.
+ * @property traveledMeters Distance covered along the active route in meters. The map feeds this
+ *   same forward-only value to the puck and uses it to trim the active route line and its traffic
+ *   colors, so the puck, the banner, and the line all use the same progress.
  */
 data class NavigationUiState(
     val destinationName: String,
@@ -134,4 +152,5 @@ data class NavigationUiState(
     val remainingDurationSeconds: Double,
     val etaEpochMillis: Long,
     val isOffRoute: Boolean = false,
+    val traveledMeters: Double = 0.0,
 )

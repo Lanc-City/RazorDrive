@@ -94,6 +94,48 @@ class RoutePreferencesTest {
     }
 
     @Test
+    fun defaultPreferences_doNotAvoidTollsHighwaysOrFerries() {
+        val defaults = RoutePreferences()
+        assertFalse(defaults.avoidTolls)
+        assertFalse(defaults.avoidHighways)
+        assertFalse(defaults.avoidFerries)
+        assertFalse(defaults.avoidsAnything)
+    }
+
+    @Test
+    fun preferredRoute_withAvoidTolls_picksFastestRouteWithoutTollNotice() {
+        val tollFast = testRoute("toll-fast", 1000.0, 60.0).copy(
+            restrictions = listOf(
+                RoadRestriction(
+                    text = "This route has tolls",
+                    location = GeoPoint(37.7749, -122.4194),
+                    isClosure = false,
+                    isToll = true,
+                ),
+            ),
+        )
+        val freeSlow = testRoute("free-slow", 1200.0, 80.0)
+        assertTrue(tollFast.usesTollRoads())
+        assertFalse(freeSlow.usesTollRoads())
+
+        assertEquals(freeSlow, preferredRoute(listOf(tollFast, freeSlow), RoutePreferences(avoidTolls = true)))
+        assertEquals("without Avoid tolls the fastest route stays selected", tollFast, preferredRoute(listOf(tollFast, freeSlow), RoutePreferences()))
+        assertEquals(
+            "when every option has a toll notice the fastest is kept",
+            tollFast,
+            preferredRoute(listOf(tollFast, freeSlow.copy(restrictions = tollFast.restrictions)), RoutePreferences(avoidTolls = true)),
+        )
+    }
+
+    @Test
+    fun avoidCountAndFlag_reflectTollsHighwaysAndFerries() {
+        assertFalse(RoutePreferences().avoidsAnything)
+        assertEquals(0, RoutePreferences().avoidCount)
+        assertEquals(3, RoutePreferences(avoidHighways = true, avoidTolls = true, avoidFerries = true).avoidCount)
+        assertTrue(RoutePreferences(avoidFerries = true).avoidsAnything)
+    }
+
+    @Test
     fun preferredRoute_withNoRoutes_isNull() {
         assertNull(preferredRoute(emptyList(), RoutePreferences()))
         assertNull(preferredRoute(emptyList(), RoutePreferences(avoidHighways = true)))

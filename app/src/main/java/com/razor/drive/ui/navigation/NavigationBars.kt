@@ -36,6 +36,10 @@ import com.razor.drive.ui.search.formatManeuverDistance
  * @param instruction Text of the next maneuver, for example "Turn right onto Market Street".
  * @param icon Maneuver icon to draw.
  * @param distanceMeters Distance to the maneuver.
+ * @param isRerouting True while the driver is off the route and a new route is being requested.
+ *   The banner then says so instead of showing the old maneuver and a frozen distance. The caller
+ *   suppresses the previous route's step during this time, and the icon stays neutral here even
+ *   if an old maneuver icon was passed in.
  */
 @Composable
 fun NavigationInstructionBanner(
@@ -43,6 +47,7 @@ fun NavigationInstructionBanner(
     icon: ManeuverIcon,
     distanceMeters: Double,
     modifier: Modifier = Modifier,
+    isRerouting: Boolean = false,
 ) {
     Surface(
         modifier = modifier,
@@ -64,19 +69,26 @@ fun NavigationInstructionBanner(
                 modifier = Modifier.size(52.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    ManeuverIconView(icon = icon, modifier = Modifier.size(30.dp))
+                    ManeuverIconView(
+                        icon = if (isRerouting) ManeuverIcon.STRAIGHT else icon,
+                        modifier = Modifier.size(30.dp),
+                    )
                 }
             }
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = instruction,
+                    text = if (isRerouting) stringResource(R.string.navigation_rerouting) else instruction,
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = formatManeuverDistance(distanceMeters),
+                    text = if (isRerouting) {
+                        stringResource(R.string.navigation_rerouting_detail)
+                    } else {
+                        formatManeuverDistance(distanceMeters)
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary,
                 )

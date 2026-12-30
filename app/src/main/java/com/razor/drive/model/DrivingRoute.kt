@@ -9,6 +9,12 @@ data class DrivingRoute(
     val geometry: List<GeoPoint>,
     /** Turn-by-turn maneuvers in travel order. Empty when the routing service gave no steps. */
     val steps: List<RouteStep> = emptyList(),
+    /** Live traffic flow samples along the route corridor. Empty without traffic data. */
+    val traffic: List<CorridorTrafficSpan> = emptyList(),
+    /** Road closures, restrictions, or access warnings reported on the route corridor. */
+    val restrictions: List<RoadRestriction> = emptyList(),
+    /** True when the route line and travel time come from a live traffic corridor source. */
+    val trafficAware: Boolean = false,
 ) {
     val distanceMiles: Double
         get() = distanceMeters / METERS_PER_MILE

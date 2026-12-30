@@ -6,7 +6,7 @@
     <string name="welcome_feature_search_title">Free place search</string>
     <string name="welcome_feature_search_body">Search places with no account and no API key. Google first, with Photon and Nominatim as fallback.</string>
     <string name="welcome_feature_routes_title">Driving-only routes</string>
-    <string name="welcome_feature_routes_body">Get routes made for driving, with alternatives when they are available.</string>
+    <string name="welcome_feature_routes_body">Get driving routes with live traffic, road closures, and turn-by-turn guidance.</string>
     <string name="welcome_feature_alerts_title">Live alerts</string>
     <string name="welcome_feature_alerts_body">Turn-by-turn guidance and alerts, sent as notifications while you drive.</string>
     <string name="welcome_privacy_title">Privacy and data</string>
@@ -27,8 +27,6 @@
     <string name="search_hint">Where to?</string>
     <string name="search_clear">Clear search</string>
     <string name="search_back">Back</string>
-    <string name="search_go">Go</string>
-    <string name="search_top_match">Top match</string>
     <string name="search_status_failed">Search failed</string>
     <string name="search_status_no_results">No matches</string>
     <plurals name="search_results_count">
@@ -43,6 +41,23 @@
     <string name="where_to_no_recents">No recent destinations yet. Search for a place to get started.</string>
     <string name="where_to_choose_shortcut">Choose a place for %1$s</string>
     <string name="where_to_cancel">Cancel</string>
+
+    <!-- Place details -->
+    <string name="place_open_now">Open now</string>
+    <string name="place_closed">Closed</string>
+    <string name="place_save">Save</string>
+    <string name="place_saved">Saved</string>
+    <string name="place_call">Call</string>
+    <string name="place_share">Share</string>
+    <string name="place_more">More</string>
+    <string name="place_view_routes">View routes</string>
+    <string name="place_opening_hours">Opening hours</string>
+    <string name="place_loading_details">Loading hours and contact details…</string>
+    <string name="place_close">Close place details</string>
+    <string name="place_expand">Expand place details</string>
+    <string name="place_collapse">Collapse place details</string>
+    <string name="place_show_hours">Show opening hours</string>
+    <string name="place_hide_hours">Hide opening hours</string>
 
     <!-- Speed HUD -->
     <string name="speed_hud_mph">MPH</string>
@@ -76,15 +91,25 @@
     <string name="route_alternative">Alternative route</string>
     <string name="route_avoids_highways">Avoids highways</string>
     <string name="route_no_avoid_highways">No route avoids highways</string>
+    <string name="route_avoid">Avoid</string>
+    <string name="route_avoid_count">Avoid · %1$d</string>
+    <string name="route_avoid_tolls">Avoid tolls</string>
     <string name="route_avoid_highways">Avoid highways</string>
+    <string name="route_avoid_ferries">Avoid ferries</string>
+    <string name="route_avoid_selected">Selected</string>
+    <string name="route_notice_closure">Road closure · %1$s</string>
+    <string name="route_notice_toll">Toll road · %1$s</string>
+    <string name="route_notice_restriction">Road restriction · %1$s</string>
     <string name="route_best_tag">Best</string>
     <string name="route_best_with_distance">Best · %1$s</string>
-    <string name="route_attribution">Driving routes by OSRM · Data © OpenStreetMap contributors</string>
+    <string name="route_attribution">Live corridor by Google · Steps by OSRM/Valhalla</string>
 
     <!-- Active navigation -->
     <string name="navigation_end">End</string>
     <string name="navigation_remaining_distance">%1$s remaining</string>
     <string name="navigation_follow_route">Follow the route</string>
+    <string name="navigation_rerouting">Off route · Rerouting…</string>
+    <string name="navigation_rerouting_detail">Finding a new route</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -135,7 +160,7 @@
     <string name="camera_distance_early">0.5 mi</string>
     <string name="section_search">Search &amp; Privacy</string>
     <string name="use_without_google">Use without Google</string>
-    <string name="use_without_google_summary">Skip Google search. Use Photon, Nominatim, and OSRM only. Live Waze reports turn off.</string>
+    <string name="use_without_google_summary">Skip Google search and the live Google traffic corridor. Use Photon, Nominatim, OSRM, and Valhalla only. Live Waze reports turn off.</string>
     <string name="search_mode_google_fallback">Search now: Google first, then Photon and Nominatim.</string>
     <string name="search_mode_google_photon">Search now: Google first, then Photon.</string>
     <string name="search_mode_photon_fallback">Search now: Photon first, then Nominatim.</string>

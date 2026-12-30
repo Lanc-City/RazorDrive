@@ -28,9 +28,9 @@ data class RouteBadge(
 )
 
 /**
- * Builds one bubble per route of [preview], fastest first. The selected route's bubble sits at the
- * middle of its line; the bubbles of the other routes sit off-center, so bubbles of routes that
- * share a road do not cover each other.
+ * Builds one callout per route of [preview], fastest first. The selected route's callout sits at the
+ * middle of its line; the callouts of the other routes sit off-center, so callouts of routes that
+ * share a road do not cover each other. Tapping a callout selects its route.
  */
 fun routeBadges(preview: RoutePreview): List<RouteBadge> {
     val selectedId = preview.routes.firstOrNull { it.id == preview.selectedRouteId }?.id

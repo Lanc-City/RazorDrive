@@ -34,6 +34,12 @@ class SavedPlacesViewModel(
         viewModelScope.launch { savedPlacesRepository.setShortcut(shortcut, place) }
     }
 
+    /** Adds [place] to saved places, or removes it when it is already saved. */
+    fun onSavedToggled(place: PlaceResult) {
+        val saved = !savedPlaces.value.isSaved(place.id)
+        viewModelScope.launch { savedPlacesRepository.setSaved(place, saved) }
+    }
+
     private companion object {
         const val STOP_TIMEOUT_MILLIS = 5_000L
     }

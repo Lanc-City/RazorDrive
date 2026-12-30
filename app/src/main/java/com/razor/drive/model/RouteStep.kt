@@ -15,7 +15,7 @@ enum class ManeuverIcon {
 }
 
 /**
- * A single maneuver on a driving route, built from an OSRM step.
+ * A single maneuver on a driving route, built from an OSRM or Valhalla step.
  *
  * @property id Stable id, unique within the route.
  * @property instruction Instruction text for the banner, for example "Turn right onto Market Street".

@@ -3,6 +3,7 @@ package com.razor.drive.ui.search
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.razor.drive.data.SettingsRepository
+import com.razor.drive.data.places.PlaceDetailsRepository
 import com.razor.drive.data.places.PlaceSearchOutcome
 import com.razor.drive.data.places.PlaceSearchRepository
 import com.razor.drive.data.routing.RoutingService
@@ -12,13 +13,17 @@ import com.razor.drive.model.DefaultLocation
 import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.OffRouteDetector
+import com.razor.drive.model.OffRouteTuning
 import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.RoutePreferences
 import com.razor.drive.model.RoutePreview
+import com.razor.drive.model.RouteProgress
+import com.razor.drive.model.RouteProgressTracker
 import com.razor.drive.model.SearchFailure
 import com.razor.drive.model.UserLocation
 import com.razor.drive.model.preferredRoute
-import com.razor.drive.model.computeRouteProgress
+import com.razor.drive.model.shortestAngleDelta
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -50,7 +55,10 @@ import kotlinx.coroutines.launch
  * Search is key-free. While "Use without Google" is off (the default), Google web search runs
  * first. Empty results, a timeout, or an error fall back to Photon, then to Nominatim while the
  * "Search fallback" switch is on. While "Use without Google" is on, Google is skipped and Photon
- * runs first with the same Nominatim fallback. Driving routes always come from OSRM.
+ * runs first with the same Nominatim fallback. Driving routes use an anonymous Google live
+ * corridor for the route line, live time, traffic, and road restrictions, with turn-by-turn steps
+ * from OSRM (primary) or Valhalla (fallback) projected onto that corridor. When the corridor is
+ * off or unavailable, direct OSRM routing is used, then Valhalla.
  *
  * Each new search cancels the request that is still running. Every request carries its query and
  * a request id, and a reply is applied only when it still matches the active query, so an old or
@@ -65,11 +73,13 @@ import kotlinx.coroutines.launch
  * when no fix is available does the current map center take its place, and [DefaultLocation] is the
  * last resort before the map has reported a center.
  *
- * Picking a destination from the search results or from the Home and Work shortcuts, or tapping a
- * "Go" button, always opens the route preview first: the driving routes are requested with
- * alternatives, and navigation does not start yet. The preview shows every route option with its
- * time and distance, and the "Avoid highways" preference picks the fastest route that stays off
- * highways among those options. [onStartNavigation], called by the preview's "Go now" button, then
+ * Picking a destination from the search results, recents, or the Home and Work shortcuts opens its
+ * place details sheet first: the map centers a destination pin and the sheet shows address,
+ * category, rating, phone, and opening hours when known. Routes are requested only after the user
+ * taps "View routes" ([onViewRoutes]). The route preview then shows up to three distinct routes
+ * with their time and distance, merged from the Google corridor, OSRM, and Valhalla using the same
+ * avoid options (tolls, highways, ferries); those options are sent to all route providers again
+ * when they change. [onStartNavigation], called by the preview's "Go now" button, then
  * starts turn-by-turn guidance on the selected route. Guidance advances with [onUserLocationChanged]
  * and ends with [onEndNavigation].
  *
@@ -80,13 +90,19 @@ import kotlinx.coroutines.launch
  * While a route is active, every location fix is checked against the route line and the nearest
  * turn point with [OffRouteDetector]. The 50 ft distance is only the fallback: a fix past the turn
  * point along the incoming road, or a fix that turns away from the route while the distance
- * grows, confirms off-route at once even under 50 ft. Then [NavigationUiState.isOffRoute] turns
- * true, so the map puck follows the real fixes instead of the old line, and the old banner, ETA,
- * and voice pause. A new route is requested at once from the latest GPS position and heading, with
- * [REROUTE_COOLDOWN_MILLIS] between automatic attempts so failures do not loop. When the new route
- * arrives it replaces the active route line, remaining distance,
- * ETA, and turn-by-turn instructions, and guidance starts again smoothly with its first maneuver.
+ * grows, confirms off-route at once even under 50 ft. A single noisy fix just past 50 ft with the
+ * heading still on the road does not confirm; two good fixes in a row past it do. Then
+ * [NavigationUiState.isOffRoute] turns true, so the map puck follows the real fixes instead of the
+ * old line, the old maneuver step is cleared (locked out), the banner says that a new route is
+ * being found, and the old ETA and voice pause. A new route is requested at once from the latest
+ * GPS position and heading, with [REROUTE_COOLDOWN_MILLIS] between automatic attempts so failures
+ * do not loop. Two good fixes in a row back on the current route line resume guidance and drop
+ * the pending reroute. When the new route arrives it replaces the active route line, remaining
+ * distance, ETA, and turn-by-turn instructions. Its banner is seeded from the newest fix snapped
+ * onto the new route, so no step from the previous route is left on screen. Progress along the
+ * route never slips backwards on GPS noise.
  *
+ * @param placeDetailsRepository Loads extra details for the selected place when a provider has them.
  * @param navigationVoice Speaks turn-by-turn instructions. Defaults to a silent voice.
  * @param nowMillis Clock used for the navigation ETA. Tests replace it for a fixed time.
  */
@@ -95,6 +111,7 @@ class SearchViewModel(
     private val placeSearchRepository: PlaceSearchRepository,
     private val routingService: RoutingService,
     settingsRepository: SettingsRepository,
+    private val placeDetailsRepository: PlaceDetailsRepository = PlaceDetailsRepository.None,
     private val navigationVoice: NavigationVoice = NavigationVoice.None,
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
@@ -177,6 +194,11 @@ class SearchViewModel(
         initialValue = SearchUiState(),
     )
 
+    private val _placeDetails = MutableStateFlow<PlaceDetailsUiState?>(null)
+
+    /** Selected place and loaded details for the first step of the destination flow. */
+    val placeDetails: StateFlow<PlaceDetailsUiState?> = _placeDetails.asStateFlow()
+
     private val _routeState = MutableStateFlow<RouteUiState>(RouteUiState.None)
     val routeState: StateFlow<RouteUiState> = _routeState.asStateFlow()
 
@@ -186,6 +208,7 @@ class SearchViewModel(
     val navigationState: StateFlow<NavigationUiState?> = _navigationState.asStateFlow()
 
     private var routeJob: Job? = null
+    private var detailsJob: Job? = null
     private var rerouteJob: Job? = null
     private var routeRequestCount: Long = 0L
     private var searchJob: Job? = null
@@ -198,6 +221,7 @@ class SearchViewModel(
     private var settledSearch: SettledSearch? = null
     private var activeNavigation: ActiveNavigation? = null
     private val maneuverAnnouncer = ManeuverAnnouncer()
+    private val offRouteTuning = OffRouteTuning()
 
     /** Updates the search text. Typing while the field has focus shows the dropdown again. */
     fun onQueryChange(value: String) {
@@ -241,10 +265,10 @@ class SearchViewModel(
     /** Applies one fix to the active route: progress on route, or detection and rerouting off it. */
     private fun onNavigationFix(active: ActiveNavigation, fix: UserLocation) {
         if (active.tracker.isOffRoute) {
-            ensureReroute(active)
+            onOffRouteFix(active, fix)
             return
         }
-        val progress = computeRouteProgress(active.route, fix.coordinate)
+        val progress = active.progressTracker.update(fix.coordinate, fix.speedMph)
         val offRoute = active.tracker.onFix(
             distanceFromRouteMeters = progress.distanceFromRouteMeters,
             headingDegrees = fix.headingDegrees,
@@ -256,15 +280,55 @@ class SearchViewModel(
             maneuverExitHeadingDegrees = progress.maneuverExitHeadingDegrees,
         )
         if (offRoute) {
-            // Keep the old instruction and ETA until the new route arrives, and stop voice guidance
-            // on the route the driver has left. The map puck follows the real fixes meanwhile.
-            _navigationState.value = _navigationState.value?.copy(isOffRoute = true)
+            // Keep the old remaining distance and ETA until the new route arrives, and stop voice
+            // guidance on the route the driver has left. The old maneuver step is locked out so
+            // the banner cannot show a stale instruction while the reroute is in progress, and
+            // the map puck follows the real fixes meanwhile.
+            active.rejoinFixes = 0
+            _navigationState.value = reroutingState(_navigationState.value)
             ensureReroute(active)
             return
         }
-        val state = navigationStateFor(active, fix.coordinate)
+        active.rejoinFixes = 0
+        val state = navigationStateFor(active, progress)
         _navigationState.value = state
         announceManeuver(state)
+    }
+
+    /**
+     * Handles a fix while the driver is off the route. One good fix back on the route line does not
+     * clear the off-route state by itself, so a noisy fix cannot cancel a reroute. After
+     * [REJOIN_CONFIRM_FIXES] good fixes in a row back on the route with the right heading,
+     * guidance resumes on the current route and the pending reroute is dropped. Otherwise a
+     * reroute is ensured.
+     */
+    private fun onOffRouteFix(active: ActiveNavigation, fix: UserLocation) {
+        val progress = active.progressTracker.update(fix.coordinate, fix.speedMph)
+        if (canRejoinRoute(fix, progress)) {
+            active.rejoinFixes++
+            if (active.rejoinFixes >= REJOIN_CONFIRM_FIXES) {
+                rerouteJob?.cancel()
+                rerouteJob = null
+                active.tracker.reset()
+                active.rejoinFixes = 0
+                _navigationState.value = navigationStateFor(active, progress)
+                return
+            }
+        } else {
+            active.rejoinFixes = 0
+        }
+        ensureReroute(active)
+    }
+
+    /** True when [fix] sits on the current route line as well as a good fix can show. */
+    private fun canRejoinRoute(fix: UserLocation, progress: RouteProgress): Boolean {
+        if (fix.accuracyMeters > offRouteTuning.maxAccuracyMeters) return false
+        if (progress.distanceFromRouteMeters > offRouteTuning.offRouteDistanceMeters) return false
+        if (progress.maneuverOvershootMeters > offRouteTuning.maneuverPassMarginMeters) return false
+        val heading = fix.headingDegrees?.toDouble() ?: return true
+        if (fix.speedMph < offRouteTuning.minHeadingSpeedMph) return true
+        val routeHeading = progress.routeHeadingDegrees ?: return true
+        return abs(shortestAngleDelta(heading, routeHeading)) < offRouteTuning.headingDivergenceDegrees
     }
 
     /**
@@ -283,6 +347,7 @@ class SearchViewModel(
                     origin = fix.coordinate,
                     destination = active.destination.coordinate,
                     originHeadingDegrees = fix.headingDegrees,
+                    preferences = active.preferences,
                 )
             } catch (error: CancellationException) {
                 throw error
@@ -297,19 +362,44 @@ class SearchViewModel(
         }
     }
 
-    /** Replaces the active route and restarts guidance on the new route's first maneuver. */
+    /**
+     * Replaces the active route and restarts guidance on the new route's first maneuver.
+     *
+     * The new route's progress tracker is seeded from the newest fix snapped onto the new route
+     * line, in case the driver moved while the request was in flight. The route preview gets the
+     * new geometry first, while the off-route state still hides the old line, and the navigation
+     * state is then built from that same seeded progress. Both state writes run in the same
+     * main-thread turn, so the geometry, the trim distance, the remaining distance and ETA, and
+     * the next maneuver step switch over together. No step from the previous route is left on
+     * screen, and the new route's line, progress, and banner all agree on the latest fix.
+     */
     private fun applyReroute(active: ActiveNavigation, routes: List<DrivingRoute>, fix: UserLocation) {
-        val selected = preferredRoute(routes, active.preferences) ?: routes.first()
+        val latest = userLocation.value ?: fix
+        val offer = routeOffer(routes, active.preferences)
+        val selected = offer.selected
         active.route = selected
         active.tracker = OffRouteDetector()
-        publishReroutedPreview(active, routes, selected, fix.coordinate)
-        // Measure from the newest fix in case the driver moved while the request was in flight.
-        val state = navigationStateFor(active, (userLocation.value ?: fix).coordinate)
+        active.progressTracker = RouteProgressTracker(selected)
+        active.rejoinFixes = 0
+        val seed = active.progressTracker.update(latest.coordinate, latest.speedMph)
+        val state = navigationStateFor(active, seed)
+        publishReroutedPreview(active, offer.routes, selected, latest.coordinate)
         _navigationState.value = state
         maneuverAnnouncer.onRouteStarted()
         navigationVoice.prepare()
         announceManeuver(state)
     }
+
+    /**
+     * Locks the banner while a reroute is in progress. The step from the route the driver left is
+     * cleared, so no stale instruction, distance, or icon is shown or spoken. The remaining
+     * distance and ETA stay as they were until the new route arrives.
+     */
+    private fun reroutingState(current: NavigationUiState?): NavigationUiState? = current?.copy(
+        step = null,
+        distanceToStepMeters = 0.0,
+        isOffRoute = true,
+    )
 
     /**
      * Puts the new route into the route preview state so the map draws its line instead of the old
@@ -353,27 +443,64 @@ class SearchViewModel(
     }
 
     /**
-     * Hides the results panel and opens the route preview for [place]: the driving routes are
-     * requested from the search origin and shown as route options. Navigation does not start yet.
+     * Step 1 of the destination flow: hides the results panel, centers the place on the map, and
+     * opens the place details sheet. No route is requested until [onViewRoutes] is called.
      */
     fun onPlaceSelected(place: PlaceResult) {
-        selectPlace(place)
+        endNavigation()
+        routeJob?.cancel()
+        routeJob = null
+        if (_routeState.value !is RouteUiState.None) _routeState.value = RouteUiState.None
+        // Keep the text, but close the dropdown until the field is focused or edited again.
+        dismissed.value = true
+        showPlaceDetails(place)
     }
 
     /**
-     * Hides the results panel and opens the route preview for [place], the same as
-     * [onPlaceSelected]. Used by the "Go" buttons on search results: the preview opens first, and
-     * the driver starts guidance from its "Go now" button.
+     * Quick path kept for callers that already know the destination: opens place details and then
+     * immediately requests routes for it.
      */
     fun onGoToPlace(place: PlaceResult) {
-        selectPlace(place)
+        onPlaceSelected(place)
+        onViewRoutes()
     }
 
-    private fun selectPlace(place: PlaceResult) {
-        endNavigation()
-        // Keep the text, but close the dropdown until the field is focused or edited again.
+    /**
+     * Step 2 of the destination flow: requests driving routes for the selected place only after
+     * the user taps "View routes" on the place details sheet.
+     */
+    fun onViewRoutes() {
+        val place = _placeDetails.value?.place ?: return
         dismissed.value = true
         requestRoutes(place, RoutePreferences())
+    }
+
+    /** Closes the place details sheet, clears its pin, and cancels any details request. */
+    fun onPlaceDetailsDismissed() {
+        detailsJob?.cancel()
+        detailsJob = null
+        _placeDetails.value = null
+        routeJob?.cancel()
+        routeJob = null
+        if (_routeState.value !is RouteUiState.None) _routeState.value = RouteUiState.None
+    }
+
+    private fun showPlaceDetails(place: PlaceResult) {
+        detailsJob?.cancel()
+        val loading = placeDetailsRepository.needsDetails(place)
+        _placeDetails.value = PlaceDetailsUiState(place, isLoadingDetails = loading)
+        if (!loading) return
+        detailsJob = viewModelScope.launch {
+            val enriched = try {
+                placeDetailsRepository.enrich(place)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                place
+            }
+            if (_placeDetails.value?.place?.id != place.id) return@launch
+            _placeDetails.value = PlaceDetailsUiState(enriched, isLoadingDetails = false)
+        }
     }
 
     /** Shows [routeId] as the selected route in the preview. Unknown ids are ignored. */
@@ -385,21 +512,25 @@ class SearchViewModel(
     }
 
     /**
-     * Turns "Avoid highways" on or off on the ready preview. While it is on, the fastest route that
-     * stays off motorway-style highways is selected; turning it off returns to the fastest route.
-     * The route options stay as requested, because OSRM's public server does not compute avoided
-     * routes. When every option uses a highway, the fastest route stays selected and the preview
-     * sheet says so.
+     * Turns "Avoid highways" on or off on the ready preview. The route request runs again with the
+     * new preference, so Google and Valhalla can compute avoided routes. The public OSRM server
+     * rejects the motorway exclusion, so an OSRM-only fallback picks the fastest returned route
+     * that stays off highways when one exists.
      */
     fun onAvoidHighwaysChanged(enabled: Boolean) {
         val state = _routeState.value as? RouteUiState.Ready ?: return
-        val preferences = state.preferences.copy(avoidHighways = enabled)
+        if (state.preferences.avoidHighways == enabled) return
+        requestRoutes(state.preview.destination, state.preferences.copy(avoidHighways = enabled))
+    }
+
+    /**
+     * Applies changed Avoid options (tolls, highways, ferries) and requests routes again so the
+     * providers can honor them. Ignored until the preview is ready.
+     */
+    fun onRoutePreferencesChanged(preferences: RoutePreferences) {
+        val state = _routeState.value as? RouteUiState.Ready ?: return
         if (preferences == state.preferences) return
-        val selected = preferredRoute(state.preview.routes, preferences) ?: state.preview.selectedRoute
-        _routeState.value = state.copy(
-            preferences = preferences,
-            preview = state.preview.copy(selectedRouteId = selected.id),
-        )
+        requestRoutes(state.preview.destination, preferences)
     }
 
     /** Requests the routes to the same destination again after a failure. */
@@ -412,7 +543,10 @@ class SearchViewModel(
         requestRoutes(destination, preferences)
     }
 
-    /** Hides the route preview and cancels a route request that is still running. */
+    /**
+     * Hides the route preview and cancels a route request that is still running. The selected
+     * place stays open, so Back returns to the place details sheet and its pin.
+     */
     fun onRoutePreviewDismissed() {
         routeJob?.cancel()
         routeJob = null
@@ -437,9 +571,17 @@ class SearchViewModel(
             preferences = preferences,
         )
         activeNavigation = active
+        detailsJob?.cancel()
+        detailsJob = null
+        _placeDetails.value = null
         query.value = ""
         dismissed.value = false
-        val state = navigationStateFor(active, userLocation.value?.coordinate ?: preview.origin)
+        val start = userLocation.value
+        val state = navigationStateFor(
+            active = active,
+            position = start?.coordinate ?: preview.origin,
+            speedMph = start?.speedMph ?: 0f,
+        )
         _navigationState.value = state
         // Get the voice ready, then speak the first upcoming instruction shortly after the start.
         maneuverAnnouncer.onRouteStarted()
@@ -480,8 +622,13 @@ class SearchViewModel(
         navigationVoice.stop()
     }
 
-    private fun navigationStateFor(active: ActiveNavigation, position: GeoPoint): NavigationUiState {
-        val progress = computeRouteProgress(active.route, position)
+    private fun navigationStateFor(
+        active: ActiveNavigation,
+        position: GeoPoint,
+        speedMph: Float = 0f,
+    ): NavigationUiState = navigationStateFor(active, active.progressTracker.update(position, speedMph))
+
+    private fun navigationStateFor(active: ActiveNavigation, progress: RouteProgress): NavigationUiState {
         val remainingSeconds = progress.remainingDurationSeconds
         return NavigationUiState(
             destinationName = active.destination.name,
@@ -490,6 +637,7 @@ class SearchViewModel(
             remainingDistanceMeters = progress.remainingDistanceMeters,
             remainingDurationSeconds = remainingSeconds,
             etaEpochMillis = nowMillis() + (remainingSeconds * MILLIS_PER_SECOND).toLong(),
+            traveledMeters = progress.traveledMeters,
         )
     }
 
@@ -584,7 +732,11 @@ class SearchViewModel(
         _routeState.value = RouteUiState.Loading(destination, preferences)
         routeJob = viewModelScope.launch {
             val routes = try {
-                routingService.drivingRoutes(origin = origin, destination = destination.coordinate)
+                routingService.drivingRoutes(
+                    origin = origin,
+                    destination = destination.coordinate,
+                    preferences = preferences,
+                )
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -595,18 +747,40 @@ class SearchViewModel(
                 _routeState.value = RouteUiState.Failed(destination, RouteFailure.NO_ROUTE, preferences)
             } else {
                 routeRequestCount++
-                val selected = preferredRoute(routes, preferences) ?: routes.first()
+                val offer = routeOffer(routes, preferences)
                 val preview = RoutePreview(
                     origin = origin,
                     destination = destination,
-                    routes = routes,
-                    selectedRouteId = selected.id,
+                    routes = offer.routes,
+                    selectedRouteId = offer.selected.id,
                     requestId = routeRequestCount,
                 )
                 _routeState.value = RouteUiState.Ready(preview, preferences)
             }
         }
     }
+
+    /**
+     * Picks the selected route for [preferences] from every returned route, then keeps at most
+     * [MAX_ROUTE_OPTIONS] fastest routes on the map and preview. When an Avoid option selected a
+     * route outside the fastest few, that route takes the last option slot so the avoid choice
+     * stays visible, selectable, and usable for reroutes.
+     */
+    private fun routeOffer(routes: List<DrivingRoute>, preferences: RoutePreferences): RouteOffer {
+        val selected = preferredRoute(routes, preferences) ?: routes.first()
+        val fastest = routes.take(MAX_ROUTE_OPTIONS)
+        val offered = if (fastest.any { it.id == selected.id }) {
+            fastest
+        } else {
+            fastest.take(MAX_ROUTE_OPTIONS - 1) + selected
+        }
+        return RouteOffer(routes = offered, selected = selected)
+    }
+
+    private data class RouteOffer(
+        val routes: List<DrivingRoute>,
+        val selected: DrivingRoute,
+    )
 
     private data class SearchTrigger(
         val query: String,
@@ -647,16 +821,26 @@ class SearchViewModel(
     ) {
         /** Tracks whether the driver has left [route]. Replaced when a fresh route arrives. */
         var tracker: OffRouteDetector = OffRouteDetector()
+
+        /** Forward-only progress along [route]. Replaced when a fresh route arrives. */
+        var progressTracker: RouteProgressTracker = RouteProgressTracker(route)
+
+        /** Consecutive good fixes back on [route] while off-route. */
+        var rejoinFixes: Int = 0
     }
 
     private companion object {
         const val SEARCH_DEBOUNCE_MILLIS = 300L
         const val MAX_QUERY_LENGTH = 120
+        const val MAX_ROUTE_OPTIONS = 3
         const val STOP_TIMEOUT_MILLIS = 5_000L
         const val MILLIS_PER_SECOND = 1000.0
 
         /** Short pause between the start of a route and its first spoken instruction. */
         const val ROUTE_START_ANNOUNCE_DELAY_MILLIS = 800L
+
+        /** Good fixes back on the route line needed to resume guidance while off-route. */
+        const val REJOIN_CONFIRM_FIXES = 2
     }
 }
 
