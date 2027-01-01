@@ -3,6 +3,7 @@ package com.razor.drive.ui.map
 import androidx.lifecycle.viewModelScope
 import com.razor.drive.FakeAlertVoice
 import com.razor.drive.FakeDeFlockCameraRepository
+import com.razor.drive.FakeLocationSeedStore
 import com.razor.drive.FakeLocationSource
 import com.razor.drive.FakeMapStyleAssetSource
 import com.razor.drive.FakeRoadAlertRepository
@@ -13,9 +14,11 @@ import com.razor.drive.model.AlertDistance
 import com.razor.drive.model.AlertFeed
 import com.razor.drive.model.DeFlockCamera
 import com.razor.drive.model.DriveState
+import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.RoadAlertSubtype
 import com.razor.drive.model.TrafficJam
 import com.razor.drive.testAlert
 import com.razor.drive.testCamera
@@ -87,6 +90,87 @@ class MapViewModelTest {
             Thread.sleep(5L)
             runCurrent()
         }
+    }
+
+    /** Builds a MapViewModel whose style and seed loads run on the test dispatcher. */
+    private fun seededViewModel(seedStore: FakeLocationSeedStore): MapViewModel = MapViewModel(
+        settingsRepository = settings,
+        styleAssetSource = FakeMapStyleAssetSource(),
+        locationSource = locationSource,
+        alertRepository = alerts,
+        deFlockRepository = deFlock,
+        speedLimitRepository = speedLimit,
+        alertVoice = voice,
+        nowMillis = { now },
+        locationSeedStore = seedStore,
+        ioDispatcher = dispatcher,
+    )
+
+    @Test
+    fun savedLocationSeed_setsInitialCameraAndPuckBeforeAnyFreshFix() = runTest(dispatcher) {
+        val cached = LocationFix(
+            coordinate = GeoPoint(39.9626, -76.7277),
+            accuracyMeters = 12f,
+            speedMph = 25f,
+            headingDegrees = 90f,
+        )
+        val seeded = seededViewModel(FakeLocationSeedStore(cached))
+        backgroundScope.launch { seeded.uiState.collect {} }
+        runCurrent()
+        seeded.startLocationUpdates()
+        runCurrent()
+
+        val state = seeded.uiState.value
+        assertEquals(cached.coordinate, state.driveState.fix)
+        assertEquals(cached.coordinate, state.userLocation?.coordinate)
+        assertEquals(0f, state.driveState.speedMph)
+        assertEquals(0f, state.userLocation?.speedMph)
+        assertEquals(90f, state.driveState.headingDegrees)
+        assertTrue(state.styleJson != null)
+        seeded.stopLocationUpdates()
+        seeded.viewModelScope.cancel()
+    }
+
+    @Test
+    fun platformLastKnownSeed_isUsedWhenNoSavedSeedExists() = runTest(dispatcher) {
+        val platformFix = LocationFix(
+            coordinate = GeoPoint(40.0, -75.0),
+            accuracyMeters = 30f,
+            speedMph = 12f,
+            headingDegrees = null,
+        )
+        locationSource.seedFix = platformFix
+        val seeded = seededViewModel(FakeLocationSeedStore())
+        backgroundScope.launch { seeded.uiState.collect {} }
+        seeded.startLocationUpdates()
+        runCurrent()
+
+        assertEquals(platformFix.coordinate, seeded.uiState.value.driveState.fix)
+        assertEquals(platformFix.coordinate, seeded.uiState.value.userLocation?.coordinate)
+        assertEquals(0f, seeded.uiState.value.driveState.speedMph)
+        seeded.stopLocationUpdates()
+        seeded.viewModelScope.cancel()
+    }
+
+    @Test
+    fun freshFix_replacesSavedSeedAndIsSavedForNextStart() = runTest(dispatcher) {
+        val cached = LocationFix(GeoPoint(39.9626, -76.7277), 12f, 0f, 90f)
+        val seedStore = FakeLocationSeedStore(cached)
+        val seeded = seededViewModel(seedStore)
+        backgroundScope.launch { seeded.uiState.collect {} }
+        seeded.startLocationUpdates()
+        runCurrent()
+
+        val fresh = LocationFix(GeoPoint(39.9500, -76.7300), 5f, 30f, 180f)
+        locationSource.emit(fresh)
+        runCurrent()
+
+        assertEquals(fresh.coordinate, seeded.uiState.value.driveState.fix)
+        assertEquals(fresh.speedMph, seeded.uiState.value.driveState.speedMph)
+        assertEquals(fresh.coordinate, seeded.uiState.value.userLocation?.coordinate)
+        assertEquals(listOf(fresh), seedStore.writes)
+        seeded.stopLocationUpdates()
+        seeded.viewModelScope.cancel()
     }
 
     @Test
@@ -275,6 +359,177 @@ class MapViewModelTest {
         runCurrent()
         assertEquals(2, alerts.refreshes.size)
         assertEquals(listOf("crash-1", "roadworks-1"), viewModel.uiState.value.alerts.map { it.id })
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun closureAndTrafficJamSwitches_filterEachCategoryIndependently() = runTest(dispatcher) {
+        alerts.feed = AlertFeed(
+            alerts = listOf(
+                testAlert("closure-1", RoadAlertCategory.CLOSURE),
+                testAlert("hazard-1", RoadAlertCategory.HAZARD),
+            ),
+            jams = listOf(testJam("jam-1")),
+        )
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.onMapCenterChanged(GeoPoint(48.8584, 2.2945))
+        runCurrent()
+
+        assertEquals(listOf("closure-1", "hazard-1"), viewModel.uiState.value.alerts.map { it.id })
+        assertEquals(listOf("jam-1"), viewModel.uiState.value.trafficJams.map { it.id })
+        viewModel.onAlertTapped(AlertTap("closure-1", RoadAlertCategory.CLOSURE))
+        runCurrent()
+        assertEquals("closure-1", viewModel.uiState.value.selectedAlert?.id)
+
+        // Turning closures off hides only closure reports and closes the open closure card.
+        settings.settings.value = settings.settings.value.copy(alertClosures = false)
+        runCurrent()
+        assertEquals(listOf("hazard-1"), viewModel.uiState.value.alerts.map { it.id })
+        assertNull("the open closure card closes when closures are switched off", viewModel.uiState.value.selectedAlert)
+        assertEquals("traffic jam lines stay visible", listOf("jam-1"), viewModel.uiState.value.trafficJams.map { it.id })
+
+        // Turning closures on and traffic jams off shows closure reports and hides only the lines.
+        settings.settings.value = settings.settings.value.copy(alertClosures = true, alertTrafficJams = false)
+        runCurrent()
+        assertEquals(listOf("closure-1", "hazard-1"), viewModel.uiState.value.alerts.map { it.id })
+        assertTrue("traffic jam lines hide when traffic jams are switched off", viewModel.uiState.value.trafficJams.isEmpty())
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun stoppedCarsSwitch_filtersOnlyStoppedCarHazardsAndClosesItsCard() = runTest(dispatcher) {
+        alerts.feed = AlertFeed(
+            alerts = listOf(
+                testAlert("stopped-1", RoadAlertCategory.HAZARD, subtype = RoadAlertSubtype.CAR_STOPPED),
+                testAlert("hazard-1", RoadAlertCategory.HAZARD),
+                testAlert("closure-1", RoadAlertCategory.CLOSURE),
+            ),
+        )
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.onMapCenterChanged(GeoPoint(48.8584, 2.2945))
+        runCurrent()
+        assertEquals(
+            listOf("stopped-1", "hazard-1", "closure-1"),
+            viewModel.uiState.value.alerts.map { it.id },
+        )
+
+        viewModel.onAlertTapped(AlertTap("stopped-1", RoadAlertCategory.HAZARD))
+        runCurrent()
+        assertEquals("stopped-1", viewModel.uiState.value.selectedAlert?.id)
+
+        // Turning stopped cars off hides only that subtype and closes its open card.
+        settings.settings.value = settings.settings.value.copy(alertStoppedCars = false)
+        runCurrent()
+        assertEquals(listOf("hazard-1", "closure-1"), viewModel.uiState.value.alerts.map { it.id })
+        assertNull("the open stopped-car card closes when its switch is off", viewModel.uiState.value.selectedAlert)
+
+        // General hazards and closures stay on the Hazards and Road closures switches.
+        settings.settings.value = settings.settings.value.copy(alertStoppedCars = true, alertHazards = false)
+        runCurrent()
+        assertEquals(listOf("closure-1"), viewModel.uiState.value.alerts.map { it.id })
+
+        settings.settings.value = settings.settings.value.copy(alertHazards = true)
+        runCurrent()
+        assertEquals(
+            "turning both switches back on restores the stopped car",
+            listOf("stopped-1", "hazard-1", "closure-1"),
+            viewModel.uiState.value.alerts.map { it.id },
+        )
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun alertNotThere_hidesReportSendsItToWazeAndClosesCard() = runTest(dispatcher) {
+        val closure = testAlert("closure-1", RoadAlertCategory.CLOSURE)
+        val crash = testAlert("crash-1", RoadAlertCategory.CRASH)
+        alerts.feed = AlertFeed(alerts = listOf(closure, crash), jams = emptyList())
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.onMapCenterChanged(GeoPoint(48.8584, 2.2945))
+        runCurrent()
+        assertEquals(listOf("closure-1", "crash-1"), viewModel.uiState.value.alerts.map { it.id })
+
+        viewModel.onAlertTapped(AlertTap("closure-1", RoadAlertCategory.CLOSURE))
+        runCurrent()
+        assertEquals("closure-1", viewModel.uiState.value.selectedAlert?.id)
+
+        viewModel.onAlertNotThere("closure-1")
+        runCurrent()
+        assertEquals("the report is hidden at once", listOf("crash-1"), viewModel.uiState.value.alerts.map { it.id })
+        assertNull("the open card closes", viewModel.uiState.value.selectedAlert)
+        assertEquals("Waze gets one Not there report", listOf("closure-1"), alerts.notThereRequests)
+        assertEquals("the dismissal is saved on the device", setOf("closure-1"), settings.dismissedAlerts.value)
+
+        viewModel.onAlertNotThere("closure-1")
+        runCurrent()
+        assertEquals("an already hidden report is not sent again", 1, alerts.notThereRequests.size)
+
+        // A later poll that still returns the stale report keeps it hidden.
+        now += 60_000
+        viewModel.onMapCenterChanged(GeoPoint(48.90, 2.35))
+        runCurrent()
+        assertEquals(2, alerts.refreshes.size)
+        assertEquals(listOf("crash-1"), viewModel.uiState.value.alerts.map { it.id })
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun alertNotThere_ignoresNonClosureReports() = runTest(dispatcher) {
+        alerts.feed = AlertFeed(
+            alerts = listOf(
+                testAlert("police-1", RoadAlertCategory.POLICE),
+                testAlert("closure-1", RoadAlertCategory.CLOSURE),
+            ),
+            jams = emptyList(),
+        )
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.onMapCenterChanged(GeoPoint(48.8584, 2.2945))
+        runCurrent()
+
+        viewModel.onAlertTapped(AlertTap("police-1", RoadAlertCategory.POLICE))
+        runCurrent()
+        viewModel.onAlertNotThere("police-1")
+        runCurrent()
+
+        assertEquals(
+            "a police report stays on the map",
+            listOf("police-1", "closure-1"),
+            viewModel.uiState.value.alerts.map { it.id },
+        )
+        assertEquals("police-1", viewModel.uiState.value.selectedAlert?.id)
+        assertTrue("nothing is sent for a non-closure report", alerts.notThereRequests.isEmpty())
+        assertTrue("nothing is saved for a non-closure report", settings.dismissedAlerts.value.isEmpty())
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun persistedDismissedClosure_staysHiddenAfterReload() = runTest(dispatcher) {
+        settings.dismissedAlerts.value = setOf("closure-1")
+        alerts.feed = AlertFeed(
+            alerts = listOf(
+                testAlert("closure-1", RoadAlertCategory.CLOSURE),
+                testAlert("crash-1", RoadAlertCategory.CRASH),
+            ),
+            jams = emptyList(),
+        )
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.onMapCenterChanged(GeoPoint(48.8584, 2.2945))
+        runCurrent()
+
+        assertEquals(
+            "a saved Not there report stays hidden after the map reloads",
+            listOf("crash-1"),
+            viewModel.uiState.value.alerts.map { it.id },
+        )
         viewModel.stopLocationUpdates()
     }
 
@@ -587,17 +842,19 @@ class MapViewModelTest {
     @Test
     fun drivingAlert_showsCompactPassivePopupAndTapInspectionReplacesIt() = runTest(dispatcher) {
         val paris = GeoPoint(48.8584, 2.2945)
+        // About 133 m north: inside the 143 m normal lead at 40 mph when heading north.
         val police = testAlert(
             "police-1",
             RoadAlertCategory.POLICE,
-            GeoPoint(paris.latitude + 0.003, paris.longitude),
+            GeoPoint(paris.latitude + 0.0012, paris.longitude),
         )
         alerts.feed = AlertFeed(alerts = listOf(police), jams = emptyList())
         collectUiState()
         viewModel.startLocationUpdates()
         runCurrent()
-        locationSource.emit(LocationFix(paris, 5f, 25f, 90f))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
         advanceTimeBy(15_000)
         runCurrent()
 
@@ -609,9 +866,9 @@ class MapViewModelTest {
         assertNull(viewModel.uiState.value.passiveAlert)
 
         // Leaving and approaching again re-arms the pop-up, and a tap clears it.
-        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.05, paris.longitude), 5f, 25f, 90f))
+        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.05, paris.longitude), 5f, 40f, 0f))
         runCurrent()
-        locationSource.emit(LocationFix(paris, 5f, 25f, 90f))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
         assertEquals("police-1", viewModel.uiState.value.passiveAlert?.id)
 
@@ -674,14 +931,16 @@ class MapViewModelTest {
     @Test
     fun deFlockCameras_loadAndWarnOnceInsideThreshold() = runTest(dispatcher) {
         val paris = GeoPoint(48.8584, 2.2945)
-        val near = testCamera("deflock_near", GeoPoint(paris.latitude + 0.003, paris.longitude))
+        // Near is about 111 m ahead (inside the 143 m lead at 40 mph); middle is about 2.3 km away.
+        val near = testCamera("deflock_near", GeoPoint(paris.latitude + 0.001, paris.longitude))
         val middle = testCamera("deflock_middle", GeoPoint(paris.latitude + 0.021, paris.longitude))
         deFlock.cameras = listOf(near, middle)
         collectUiState()
         viewModel.startLocationUpdates()
         runCurrent()
-        locationSource.emit(LocationFix(paris, accuracyMeters = 5f, speedMph = 0f, headingDegrees = null))
+        locationSource.emit(LocationFix(paris, accuracyMeters = 5f, speedMph = 40f, headingDegrees = 0f))
         runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
         advanceTimeBy(15_000)
         runCurrent()
 
@@ -690,17 +949,17 @@ class MapViewModelTest {
         assertEquals("the nearest camera in range warns once", listOf("deflock_near"), voice.announcedCameras.map { it.id })
 
         // More location updates near the same camera do not repeat the warning.
-        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.001, paris.longitude), 5f, 0f, null))
+        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.0005, paris.longitude), 5f, 40f, 0f))
         runCurrent()
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
         assertEquals(1, voice.announcedCameras.size)
 
         // Driving far past the camera forgets it, so a new approach warns again.
-        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.03, paris.longitude), 5f, 0f, null))
+        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.03, paris.longitude), 5f, 40f, 0f))
         runCurrent()
-        assertEquals("a camera beyond the alert distance does not warn", 1, voice.announcedCameras.size)
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        assertEquals("a camera behind or far away does not warn", 1, voice.announcedCameras.size)
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
         assertEquals(listOf("deflock_near", "deflock_near"), voice.announcedCameras.map { it.id })
         viewModel.stopLocationUpdates()
@@ -709,14 +968,16 @@ class MapViewModelTest {
     @Test
     fun cameraVoiceAndDeFlockSwitches_controlWarningsAndPins() = runTest(dispatcher) {
         val paris = GeoPoint(48.8584, 2.2945)
-        val near = testCamera("deflock_1", GeoPoint(paris.latitude + 0.003, paris.longitude))
+        // About 111 m north: inside the 143 m normal lead at 40 mph heading north.
+        val near = testCamera("deflock_1", GeoPoint(paris.latitude + 0.001, paris.longitude))
         deFlock.cameras = listOf(near)
         settings.settings.value = settings.settings.value.copy(alertVoiceEnabled = false)
         collectUiState()
         viewModel.startLocationUpdates()
         runCurrent()
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
         advanceTimeBy(15_000)
         runCurrent()
         assertEquals(listOf(near), viewModel.uiState.value.deFlockCameras)
@@ -733,7 +994,7 @@ class MapViewModelTest {
         assertTrue(viewModel.uiState.value.deFlockCameras.isEmpty())
         assertEquals(1, deFlock.clearCount)
         voice.announcedCameras.clear()
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
         advanceTimeBy(15_000)
         runCurrent()
@@ -771,9 +1032,9 @@ class MapViewModelTest {
         assertNull("opening a camera card closes the report card", viewModel.uiState.value.selectedAlert)
         assertEquals("deflock_1", viewModel.uiState.value.selectedCamera?.id)
 
-        viewModel.onCameraDismissed()
+        viewModel.onMapTapped()
         runCurrent()
-        assertNull(viewModel.uiState.value.selectedCamera)
+        assertNull("a map tap outside the card closes the camera card", viewModel.uiState.value.selectedCamera)
 
         // Tapping a report clears the camera card, and the other way round.
         viewModel.onCameraTapped("deflock_1")
@@ -815,25 +1076,27 @@ class MapViewModelTest {
     @Test
     fun wazeAlerts_announceOnceInsideThresholdAndRespectCategorySwitches() = runTest(dispatcher) {
         val paris = GeoPoint(48.8584, 2.2945)
-        val crash = testAlert("crash-1", RoadAlertCategory.CRASH, GeoPoint(paris.latitude + 0.003, paris.longitude))
-        val police = testAlert("police-1", RoadAlertCategory.POLICE, GeoPoint(paris.latitude + 0.0045, paris.longitude))
+        // Crash is about 70 m north and police about 111 m north, both inside the 143 m lead at 40 mph.
+        val crash = testAlert("crash-1", RoadAlertCategory.CRASH, GeoPoint(paris.latitude + 0.00063, paris.longitude))
+        val police = testAlert("police-1", RoadAlertCategory.POLICE, GeoPoint(paris.latitude + 0.001, paris.longitude))
         alerts.feed = AlertFeed(alerts = listOf(crash, police), jams = emptyList())
         settings.settings.value = settings.settings.value.copy(alertCrashes = false)
         collectUiState()
         viewModel.startLocationUpdates()
         runCurrent()
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
         advanceTimeBy(15_000)
         runCurrent()
         assertEquals(listOf("police-1"), viewModel.uiState.value.alerts.map { it.id })
         assertEquals("only the enabled category warns", listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
-        assertNull("a stationary driver gets no passive pop-up", viewModel.uiState.value.passiveAlert)
+        assertEquals("a moving approach shows the passive card", "police-1", viewModel.uiState.value.passiveAlert?.id)
 
         // More location updates near the same alert do not repeat the warning.
-        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.001, paris.longitude), 5f, 0f, null))
+        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.0005, paris.longitude), 5f, 40f, 0f))
         runCurrent()
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
         assertEquals(1, voice.announcedAlerts.size)
 
@@ -842,17 +1105,17 @@ class MapViewModelTest {
         runCurrent()
         assertEquals(listOf("crash-1", "police-1"), viewModel.uiState.value.alerts.map { it.id })
         assertEquals(listOf(RoadAlertCategory.POLICE, RoadAlertCategory.CRASH), voice.announcedAlerts)
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
         assertEquals(2, voice.announcedAlerts.size)
 
         // Driving far away forgets both alerts, so a new approach warns again, nearest first.
-        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.03, paris.longitude), 5f, 0f, null))
+        locationSource.emit(LocationFix(GeoPoint(paris.latitude + 0.03, paris.longitude), 5f, 40f, 0f))
         runCurrent()
         assertEquals(2, voice.announcedAlerts.size)
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
         runCurrent()
         assertEquals(
             listOf(RoadAlertCategory.POLICE, RoadAlertCategory.CRASH, RoadAlertCategory.CRASH, RoadAlertCategory.POLICE),
@@ -864,8 +1127,8 @@ class MapViewModelTest {
     @Test
     fun wazeAlerts_voiceSwitchAndAlertDistance_controlWarnings() = runTest(dispatcher) {
         val paris = GeoPoint(48.8584, 2.2945)
-        // About 500 m north: outside the 400 m near threshold, inside the 650 m normal threshold.
-        val police = testAlert("police-1", RoadAlertCategory.POLICE, GeoPoint(paris.latitude + 0.0045, paris.longitude))
+        // About 190 m north. At 60 mph: Near leads about 161 m, Normal about 215 m, Early is capped at 250 m.
+        val police = testAlert("police-1", RoadAlertCategory.POLICE, GeoPoint(paris.latitude + 0.0017, paris.longitude))
         alerts.feed = AlertFeed(alerts = listOf(police), jams = emptyList())
         settings.settings.value = settings.settings.value.copy(
             alertVoiceEnabled = false,
@@ -876,21 +1139,27 @@ class MapViewModelTest {
         runCurrent()
         locationSource.emit(LocationFix(paris, 5f, 0f, null))
         runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
         advanceTimeBy(15_000)
         runCurrent()
         assertEquals(listOf(police), viewModel.uiState.value.alerts)
         assertTrue("voice switch off silences Waze alert warnings", voice.announcedAlerts.isEmpty())
 
-        // Voice on, still outside the 400 m threshold: no warning yet.
+        // Voice on while stationary: still no warning, and the alert is not marked as delivered.
         settings.settings.value = settings.settings.value.copy(alertVoiceEnabled = true)
         runCurrent()
-        assertTrue("the near threshold must not warn at about 500 m", voice.announcedAlerts.isEmpty())
+        assertTrue("a stationary car must not warn when voice turns on", voice.announcedAlerts.isEmpty())
 
-        // The normal 650 m threshold announces the police alert once.
+        // Moving at 60 mph with Near timing: 190 m is outside the 161 m lead, so no warning yet.
+        locationSource.emit(LocationFix(paris, 5f, 60f, 0f))
+        runCurrent()
+        assertTrue("the near lead must not warn at about 190 m at 60 mph", voice.announcedAlerts.isEmpty())
+
+        // Normal timing gives about 215 m at 60 mph and announces the police alert once.
         settings.settings.value = settings.settings.value.copy(alertDistance = AlertDistance.NORMAL)
         runCurrent()
         assertEquals(listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 60f, 0f))
         runCurrent()
         assertEquals(1, voice.announcedAlerts.size)
 
@@ -899,7 +1168,7 @@ class MapViewModelTest {
         runCurrent()
         assertTrue(viewModel.uiState.value.alerts.isEmpty())
         voice.announcedAlerts.clear()
-        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        locationSource.emit(LocationFix(paris, 5f, 60f, 0f))
         runCurrent()
         assertTrue("no Waze alert warnings while live reports are off", voice.announcedAlerts.isEmpty())
 
@@ -908,6 +1177,131 @@ class MapViewModelTest {
         runCurrent()
         assertEquals(listOf(police), viewModel.uiState.value.alerts)
         assertEquals(listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun freeDriveAlerts_warnOnlyWhenMovingAheadAfterGuard_forWazeAndCameras() = runTest(dispatcher) {
+        val paris = GeoPoint(48.8584, 2.2945)
+        // Police is about 70 m north and the camera about 80 m north; both are inside the 100 m
+        // minimum lead at 25 mph when the car heads north.
+        val police = testAlert("police-1", RoadAlertCategory.POLICE, GeoPoint(paris.latitude + 0.00063, paris.longitude))
+        val camera = testCamera("camera-1", GeoPoint(paris.latitude + 0.00072, paris.longitude))
+        alerts.feed = AlertFeed(alerts = listOf(police), jams = emptyList())
+        deFlock.cameras = listOf(camera)
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        locationSource.emit(LocationFix(paris, 5f, 25f, 0f))
+        runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS / 2
+        advanceTimeBy(15_000)
+        runCurrent()
+        assertEquals(listOf(police), viewModel.uiState.value.alerts)
+        assertEquals(listOf(camera), viewModel.uiState.value.deFlockCameras)
+        assertTrue("the startup guard blocks Waze warnings", voice.announcedAlerts.isEmpty())
+        assertTrue("the startup guard blocks camera warnings", voice.announcedCameras.isEmpty())
+        assertNull(viewModel.uiState.value.passiveAlert)
+
+        // The guard has passed, but a 1 mph fix is treated as stationary.
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
+        locationSource.emit(LocationFix(paris, 5f, 1f, 0f))
+        runCurrent()
+        assertTrue("a 1 mph fix does not warn", voice.announcedAlerts.isEmpty() && voice.announcedCameras.isEmpty())
+        assertNull(viewModel.uiState.value.passiveAlert)
+
+        // Moving with a valid bearing east while both items are north: 90 degrees off, so no warning.
+        locationSource.emit(LocationFix(paris, 5f, 25f, 90f))
+        runCurrent()
+        assertTrue("alerts outside the heading cone do not warn", voice.announcedAlerts.isEmpty() && voice.announcedCameras.isEmpty())
+        assertNull(viewModel.uiState.value.passiveAlert)
+
+        // Moving north at 25 mph: both items are ahead within the tight window, so both warn.
+        locationSource.emit(LocationFix(paris, 5f, 25f, 0f))
+        runCurrent()
+        assertEquals(listOf("camera-1"), voice.announcedCameras.map { it.id })
+        assertEquals(listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
+        assertEquals("police-1", viewModel.uiState.value.passiveAlert?.id)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun activeRouteAlerts_warnForOnRouteItemsAhead_andIgnoreParallelBehindAndFarItems() = runTest(dispatcher) {
+        val paris = GeoPoint(48.8584, 2.2945)
+        val route = DrivingRoute(
+            id = "route-1",
+            distanceMeters = 1_000.0,
+            durationSeconds = 90.0,
+            geometry = listOf(paris, GeoPoint(paris.latitude + 0.01, paris.longitude)),
+        )
+        val eastOffset = 0.0008 // about 65 m east at this latitude, outside the 30 m corridor
+        val cameraOnRoute = testCamera("camera-on-route", GeoPoint(paris.latitude + 0.0012, paris.longitude))
+        val cameraParallel = testCamera("camera-parallel", GeoPoint(paris.latitude + 0.0012, paris.longitude + eastOffset))
+        val cameraBehind = testCamera("camera-behind", GeoPoint(paris.latitude - 0.0005, paris.longitude))
+        val cameraFar = testCamera("camera-far", GeoPoint(paris.latitude + 0.003, paris.longitude))
+        deFlock.cameras = listOf(cameraOnRoute, cameraParallel, cameraBehind, cameraFar)
+        val wazeOnRoute = testAlert("waze-on-route", RoadAlertCategory.POLICE, GeoPoint(paris.latitude + 0.0011, paris.longitude))
+        val wazeParallel = testAlert("waze-parallel", RoadAlertCategory.CRASH, GeoPoint(paris.latitude + 0.0011, paris.longitude + eastOffset))
+        val wazeBehind = testAlert("waze-behind", RoadAlertCategory.POLICE, GeoPoint(paris.latitude - 0.0004, paris.longitude))
+        val wazeFar = testAlert("waze-far", RoadAlertCategory.CRASH, GeoPoint(paris.latitude + 0.004, paris.longitude))
+        alerts.feed = AlertFeed(alerts = listOf(wazeOnRoute, wazeParallel, wazeBehind, wazeFar), jams = emptyList())
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.setNavigating(true)
+        viewModel.setActiveRoute(route, traveledMeters = 0.0, offRoute = false)
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
+        runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
+        advanceTimeBy(15_000)
+        runCurrent()
+
+        assertEquals("only the camera on the route ahead warns", listOf("camera-on-route"), voice.announcedCameras.map { it.id })
+        assertEquals("only the Waze report on the route ahead warns", listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
+        assertEquals("waze-on-route", viewModel.uiState.value.passiveAlert?.id)
+        viewModel.stopLocationUpdates()
+    }
+
+    @Test
+    fun activeRouteAlerts_stayQuietWhileStationaryAtStart_thenWarnWhenMoving() = runTest(dispatcher) {
+        val paris = GeoPoint(48.8584, 2.2945)
+        val route = DrivingRoute(
+            id = "route-1",
+            distanceMeters = 1_000.0,
+            durationSeconds = 90.0,
+            geometry = listOf(paris, GeoPoint(paris.latitude + 0.01, paris.longitude)),
+        )
+        val camera = testCamera("camera-1", GeoPoint(paris.latitude + 0.001, paris.longitude))
+        val police = testAlert("police-1", RoadAlertCategory.POLICE, GeoPoint(paris.latitude + 0.0009, paris.longitude))
+        deFlock.cameras = listOf(camera)
+        alerts.feed = AlertFeed(alerts = listOf(police), jams = emptyList())
+        collectUiState()
+        viewModel.startLocationUpdates()
+        runCurrent()
+        viewModel.setNavigating(true)
+        viewModel.setActiveRoute(route, traveledMeters = 0.0, offRoute = false)
+        locationSource.emit(LocationFix(paris, 5f, 0f, null))
+        runCurrent()
+        now += AlertApproachPolicy.STARTUP_GUARD_MILLIS
+        advanceTimeBy(15_000)
+        runCurrent()
+        assertEquals(listOf(camera), viewModel.uiState.value.deFlockCameras)
+        assertEquals(listOf(police), viewModel.uiState.value.alerts)
+        assertTrue("a stationary car at the route start gets no Waze warning", voice.announcedAlerts.isEmpty())
+        assertTrue("a stationary car at the route start gets no camera warning", voice.announcedCameras.isEmpty())
+        assertNull(viewModel.uiState.value.passiveAlert)
+
+        // A route progress refresh while still stationary also stays quiet.
+        viewModel.setActiveRoute(route, traveledMeters = 0.0, offRoute = false)
+        runCurrent()
+        assertTrue(voice.announcedAlerts.isEmpty() && voice.announcedCameras.isEmpty())
+
+        // Once the car moves on the route, both on-route items ahead warn.
+        locationSource.emit(LocationFix(paris, 5f, 40f, 0f))
+        runCurrent()
+        assertEquals(listOf("camera-1"), voice.announcedCameras.map { it.id })
+        assertEquals(listOf(RoadAlertCategory.POLICE), voice.announcedAlerts)
+        assertEquals("police-1", viewModel.uiState.value.passiveAlert?.id)
         viewModel.stopLocationUpdates()
     }
 

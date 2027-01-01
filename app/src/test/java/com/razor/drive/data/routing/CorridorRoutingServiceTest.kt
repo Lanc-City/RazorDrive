@@ -15,9 +15,15 @@ import com.razor.drive.model.TrafficCorridor
 import com.razor.drive.model.TrafficFlow
 import com.razor.drive.model.RouteProgressTracker
 import com.razor.drive.ui.map.routeBadges
+import com.razor.drive.ui.search.REROUTE_TIMEOUT_MILLIS
 import com.razor.drive.ui.search.formatDuration
 import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,6 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class CorridorRoutingServiceTest {
 
     private val origin = GeoPoint(latitude = 37.7749, longitude = -122.4194)
@@ -73,12 +80,14 @@ class CorridorRoutingServiceTest {
         osrm: FakeRoutingService = FakeRoutingService(routes = listOf(turnRoute())),
         valhalla: FakeRoutingService = FakeRoutingService(routes = listOf(turnRoute(id = "valhalla-0", street = "Valhalla Street"))),
         corridorTimeoutMillis: Long = 12_500L,
+        turnTimeoutMillis: Long = 8_000L,
         corridorAllowed: suspend () -> Boolean = { true },
     ) = CorridorRoutingService(
         corridorSource = source,
         osrm = osrm,
         valhalla = valhalla,
         corridorTimeoutMillis = corridorTimeoutMillis,
+        turnTimeoutMillis = turnTimeoutMillis,
         corridorAllowed = corridorAllowed,
     )
 
@@ -171,6 +180,64 @@ class CorridorRoutingServiceTest {
         val progress = RouteProgressTracker(aligned).update(offsetNorth(origin, 290.0), speedMph = 0f)
         assertEquals(1, progress.stepIndex)
         assertEquals(10.0, progress.distanceToStepMeters, 2.0)
+    }
+
+    @Test
+    fun turnStepOnStraightCorridor_isDroppedSoTheBannerFollowsTheDrawnLine() = runTest {
+        // The turn route asks for a left turn 200 m up the straight first leg of the corridor,
+        // where the drawn line does not turn at all.
+        val sideStreetCorner = offsetNorth(origin, 200.0)
+        val route = DrivingRoute(
+            id = "osrm-0",
+            distanceMeters = 1200.0,
+            durationSeconds = 120.0,
+            geometry = listOf(origin, sideStreetCorner, corner, destination),
+            steps = listOf(
+                RouteStep("step-0", "Head out on Market Street", ManeuverIcon.STRAIGHT, origin, 200.0, 20.0, "Market Street"),
+                RouteStep("step-1", "Turn left onto Side Street", ManeuverIcon.LEFT, sideStreetCorner, 300.0, 30.0, "Side Street"),
+                RouteStep("step-2", "Turn right onto 2nd Street", ManeuverIcon.RIGHT, corner, 700.0, 70.0, "2nd Street"),
+                RouteStep("step-3", "Arrive at destination", ManeuverIcon.ARRIVE, destination, 0.0, 0.0, ""),
+            ),
+        )
+
+        val aligned = service(
+            osrm = FakeRoutingService(routes = listOf(route)),
+            valhalla = FakeRoutingService(),
+        ).drivingRoutes(origin, destination).single()
+
+        assertEquals(listOf("step-0", "step-2", "step-3"), aligned.steps.map { it.id })
+        assertFalse(
+            "no step may tell the driver to turn off a straight drawn line",
+            aligned.steps.any { it.icon == ManeuverIcon.LEFT },
+        )
+        assertEquals("Turn right onto 2nd Street", aligned.steps[1].instruction)
+        assertEquals("the previous leg now runs to the real turn", 500.0, aligned.steps[0].distanceMeters, 2.0)
+        assertEquals(700.0, aligned.steps[1].distanceMeters, 2.0)
+
+        val approaching = RouteProgressTracker(aligned).update(offsetNorth(origin, 190.0), speedMph = 0f)
+        assertEquals("the banner stays on the next real turn", "Turn right onto 2nd Street", aligned.steps[approaching.stepIndex].instruction)
+        assertEquals(310.0, approaching.distanceToStepMeters, 2.0)
+    }
+
+    @Test
+    fun turnStepTurningAgainstTheCorridor_getsTheCorridorTurnDirection() = runTest {
+        val route = turnRoute(turnLocation = offsetEast(corner, 5.0)).copy(
+            steps = listOf(
+                RouteStep("step-0", "Head out on Market Street", ManeuverIcon.STRAIGHT, origin, 500.0, 50.0, "Market Street"),
+                RouteStep("step-1", "Turn left onto 2nd Street", ManeuverIcon.LEFT, offsetEast(corner, 5.0), 700.0, 70.0, "2nd Street"),
+                RouteStep("step-2", "Arrive at destination", ManeuverIcon.ARRIVE, destination, 0.0, 0.0, ""),
+            ),
+        )
+
+        val aligned = service(
+            osrm = FakeRoutingService(routes = listOf(route)),
+            valhalla = FakeRoutingService(),
+        ).drivingRoutes(origin, destination).single()
+
+        assertEquals("the corridor corner turns right, so the step must say right", "Turn right onto 2nd Street", aligned.steps[1].instruction)
+        assertEquals(ManeuverIcon.RIGHT, aligned.steps[1].icon)
+        assertEquals(corner, aligned.steps[1].location)
+        assertEquals(listOf("step-0", "step-1", "step-2"), aligned.steps.map { it.id })
     }
 
     @Test
@@ -348,6 +415,157 @@ class CorridorRoutingServiceTest {
         assertEquals(corridorGeometry, live.geometry)
         assertEquals(150.0, live.durationSeconds, 0.0)
         assertEquals(1, valhalla.calls.size)
+    }
+
+    @Test
+    fun slowTurnServices_stillReturnTheCorridorRouteInsideTheRerouteDeadline() = runTest {
+        val slowSource = object : TrafficRouteSource {
+            override suspend fun corridors(
+                origin: GeoPoint,
+                destination: GeoPoint,
+                preferences: RoutePreferences,
+            ): List<TrafficCorridor> {
+                delay(9_000)
+                return listOf(corridor)
+            }
+        }
+        val osrm = FakeRoutingService(routes = listOf(turnRoute())).apply {
+            beforeReturn = { delay(30_000) }
+        }
+        val valhalla = FakeRoutingService(routes = listOf(turnRoute(id = "valhalla-0"))).apply {
+            beforeReturn = { delay(30_000) }
+        }
+        val startedAt = testScheduler.currentTime
+
+        val routes = CorridorRoutingService(
+            corridorSource = slowSource,
+            osrm = osrm,
+            valhalla = valhalla,
+        ).drivingRoutes(origin, destination)
+
+        val route = routes.single()
+        assertEquals("corridor-0", route.id)
+        assertTrue(route.trafficAware)
+        assertTrue("a slow turn server leaves the live corridor line without steps", route.steps.isEmpty())
+        assertEquals(corridorGeometry, route.geometry)
+        assertEquals(150.0, route.durationSeconds, 0.0)
+        val elapsed = testScheduler.currentTime - startedAt
+        assertTrue(
+            "the reroute must finish inside its $REROUTE_TIMEOUT_MILLIS ms deadline, took $elapsed ms",
+            elapsed < REROUTE_TIMEOUT_MILLIS,
+        )
+    }
+
+    @Test
+    fun corridorArrivesFirst_streamsCorridorLineRightAway_thenAddsTurnSteps() = runTest {
+        val turnGate = CompletableDeferred<Unit>()
+        val osrm = FakeRoutingService(routes = listOf(turnRoute())).apply {
+            beforeReturn = { turnGate.await() }
+        }
+        val valhalla = FakeRoutingService(routes = listOf(turnRoute(id = "valhalla-0"))).apply {
+            beforeReturn = { turnGate.await() }
+        }
+        val updates = mutableListOf<List<DrivingRoute>>()
+        val collector = launch {
+            service(osrm = osrm, valhalla = valhalla)
+                .drivingRouteUpdates(origin, destination)
+                .collect { updates += it }
+        }
+        runCurrent()
+
+        // The corridor is back while OSRM and Valhalla are still held: send its line without steps.
+        assertEquals("one early corridor update", 1, updates.size)
+        val early = updates.single().single()
+        assertEquals("corridor-0", early.id)
+        assertTrue(early.trafficAware)
+        assertTrue("the early corridor route has no steps yet", early.steps.isEmpty())
+        assertEquals(corridorGeometry, early.geometry)
+        assertEquals(150.0, early.durationSeconds, 0.0)
+        assertEquals("the early update must not wait for the turn sources", 0L, testScheduler.currentTime)
+
+        turnGate.complete(Unit)
+        runCurrent()
+
+        // The turn sources finish: the same corridor line gets the aligned turn steps.
+        assertEquals("one late update with the turn steps", 2, updates.size)
+        val merged = updates.last().single()
+        assertEquals("corridor-0", merged.id)
+        assertEquals(corridorGeometry, merged.geometry)
+        assertEquals(150.0, merged.durationSeconds, 0.0)
+        assertEquals(listOf("step-0", "step-1", "step-2"), merged.steps.map { it.id })
+        assertEquals(corridor.traffic, merged.traffic)
+        assertEquals(corridor.restrictions, merged.restrictions)
+        collector.cancel()
+    }
+
+    @Test
+    fun corridorArrivesFirst_whenBothTurnSourcesFail_streamsTheCorridorLineOnce() = runTest {
+        val updates = service(
+            osrm = FakeRoutingService(error = IOException("OSRM down")),
+            valhalla = FakeRoutingService(error = IOException("Valhalla down")),
+        ).drivingRouteUpdates(origin, destination).toList()
+
+        val route = updates.single().single()
+        assertEquals("corridor-0", route.id)
+        assertTrue(route.trafficAware)
+        assertTrue("no turn source means no steps", route.steps.isEmpty())
+    }
+
+    @Test
+    fun noCorridor_streamsTurnRoutesOnceWhenTheyArrive() = runTest {
+        val direct = turnRoute()
+        val updates = service(
+            source = FakeTrafficRouteSource(corridors = emptyList()),
+            osrm = FakeRoutingService(routes = listOf(direct)),
+            valhalla = FakeRoutingService(routes = emptyList()),
+        ).drivingRouteUpdates(origin, destination).toList()
+
+        assertEquals("no empty update before the turn source answers", 1, updates.size)
+        assertEquals(listOf(direct), updates.single())
+    }
+
+    @Test
+    fun slowOsrm_withCorridorUnavailable_usesValhallaInsideTheRerouteDeadline() = runTest {
+        val source = FakeTrafficRouteSource(error = IOException("HTTP 429 from www.google.com"))
+        val osrm = FakeRoutingService(routes = listOf(turnRoute())).apply {
+            beforeReturn = { delay(30_000) }
+        }
+        val valhallaRoute = turnRoute(id = "valhalla-0", street = "Valhalla Street")
+        val valhalla = FakeRoutingService(routes = listOf(valhallaRoute))
+        val startedAt = testScheduler.currentTime
+
+        val routes = service(source = source, osrm = osrm, valhalla = valhalla)
+            .drivingRoutes(origin, destination)
+
+        assertEquals(listOf(valhallaRoute), routes)
+        val elapsed = testScheduler.currentTime - startedAt
+        assertTrue(
+            "the fallback must finish inside its $REROUTE_TIMEOUT_MILLIS ms deadline, took $elapsed ms",
+            elapsed < REROUTE_TIMEOUT_MILLIS,
+        )
+    }
+
+    @Test
+    fun noCorridorAndBothTurnServicesTimeOut_throwsAfterTheTurnTimeout() = runTest {
+        val osrm = FakeRoutingService(routes = listOf(turnRoute())).apply {
+            beforeReturn = { delay(30_000) }
+        }
+        val valhalla = FakeRoutingService(routes = listOf(turnRoute(id = "valhalla-0"))).apply {
+            beforeReturn = { delay(30_000) }
+        }
+        val service = service(
+            source = FakeTrafficRouteSource(corridors = emptyList()),
+            osrm = osrm,
+            valhalla = valhalla,
+            turnTimeoutMillis = 100L,
+        )
+
+        try {
+            service.drivingRoutes(origin, destination)
+            fail("expected the timeout error when both turn services time out")
+        } catch (expected: IOException) {
+            assertTrue("unexpected message: ${expected.message}", expected.message!!.contains("timed out"))
+        }
     }
 
     @Test

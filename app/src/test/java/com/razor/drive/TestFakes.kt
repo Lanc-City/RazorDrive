@@ -5,6 +5,7 @@ import com.razor.drive.data.SettingsRepository
 import com.razor.drive.data.alerts.DeFlockCameraRepository
 import com.razor.drive.data.alerts.RoadAlertRepository
 import com.razor.drive.data.location.LocationFix
+import com.razor.drive.data.location.LocationSeedStore
 import com.razor.drive.data.location.LocationSource
 import com.razor.drive.data.places.PlaceDetailsRepository
 import com.razor.drive.data.places.PlaceSearchService
@@ -37,7 +38,9 @@ import com.razor.drive.model.SearchProvider
 import kotlinx.coroutines.CancellationException
 import com.razor.drive.model.ThemeMode
 import com.razor.drive.model.TrafficJam
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.onCompletion
@@ -102,6 +105,32 @@ class FakeRoutingService(
         error?.let { throw it }
         return routes
     }
+
+    /**
+     * Optional scripted updates for [drivingRouteUpdates]. Each entry waits for its gate (when not
+     * null), then emits its route list. When null, [drivingRoutes] is sent once like a normal call.
+     */
+    var updates: List<Pair<CompletableDeferred<Unit>?, List<DrivingRoute>>>? = null
+
+    override fun drivingRouteUpdates(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        originHeadingDegrees: Float?,
+        preferences: RoutePreferences,
+    ): Flow<List<DrivingRoute>> = flow {
+        val script = updates
+        if (script == null) {
+            emit(drivingRoutes(origin, destination, originHeadingDegrees, preferences))
+            return@flow
+        }
+        calls += origin to destination
+        originHeadings += originHeadingDegrees
+        routePreferences += preferences
+        for ((gate, reply) in script) {
+            gate?.await()
+            emit(reply)
+        }
+    }
 }
 
 /** In-memory [TrafficRouteSource] that records calls and returns preset corridors or throws. */
@@ -127,6 +156,10 @@ class FakeSettingsRepository(
     initial: AppSettings = AppSettings(),
 ) : SettingsRepository {
     override val settings = MutableStateFlow(initial)
+
+    val dismissedAlerts = MutableStateFlow<Set<String>>(emptySet())
+
+    override val dismissedAlertIds: Flow<Set<String>> = dismissedAlerts
 
     override suspend fun setMapStyle(style: MapStyle) {
         settings.value = settings.value.copy(mapStyle = style)
@@ -180,6 +213,10 @@ class FakeSettingsRepository(
         settings.value = settings.value.copy(alertHazards = enabled)
     }
 
+    override suspend fun setAlertStoppedCars(enabled: Boolean) {
+        settings.value = settings.value.copy(alertStoppedCars = enabled)
+    }
+
     override suspend fun setAlertRoadworks(enabled: Boolean) {
         settings.value = settings.value.copy(alertRoadworks = enabled)
     }
@@ -206,6 +243,10 @@ class FakeSettingsRepository(
 
     override suspend fun setSpeedLimitWarning(enabled: Boolean) {
         settings.value = settings.value.copy(speedLimitWarning = enabled)
+    }
+
+    override suspend fun dismissAlert(alertId: String) {
+        dismissedAlerts.value = dismissedAlerts.value + alertId
     }
 }
 
@@ -274,6 +315,8 @@ class FakeRoadAlertRepository : RoadAlertRepository {
     val refreshes = mutableListOf<Refresh>()
     val thumbsUpRequests = mutableListOf<String>()
     var thumbsUpResult: Boolean = true
+    val notThereRequests = mutableListOf<String>()
+    var notThereResult: Boolean = true
     var clearCount: Int = 0
         private set
 
@@ -285,6 +328,11 @@ class FakeRoadAlertRepository : RoadAlertRepository {
     override suspend fun thumbsUp(alertId: String): Boolean {
         thumbsUpRequests += alertId
         return thumbsUpResult
+    }
+
+    override suspend fun notThere(alertId: String): Boolean {
+        notThereRequests += alertId
+        return notThereResult
     }
 
     override fun clear() {
@@ -353,12 +401,29 @@ class FakeLocationSource : LocationSource {
     var activeCollectors: Int = 0
         private set
 
+    /** Value returned by [lastKnownSeed], or null when no platform last known location exists. */
+    var seedFix: LocationFix? = null
+
     override fun locationUpdates(): Flow<LocationFix> = fixes
         .onStart { activeCollectors++ }
         .onCompletion { activeCollectors-- }
 
+    override fun lastKnownSeed(): LocationFix? = seedFix
+
     suspend fun emit(fix: LocationFix) {
         fixes.emit(fix)
+    }
+}
+
+/** In-memory [LocationSeedStore] that returns the stored fix and records writes. */
+class FakeLocationSeedStore(var stored: LocationFix? = null) : LocationSeedStore {
+    val writes = mutableListOf<LocationFix>()
+
+    override fun read(): LocationFix? = stored
+
+    override fun write(fix: LocationFix) {
+        stored = fix
+        writes += fix
     }
 }
 
@@ -387,7 +452,14 @@ fun testAlert(
     category: RoadAlertCategory = RoadAlertCategory.POLICE,
     location: GeoPoint = GeoPoint(37.7749, -122.4194),
     reportedAtMillis: Long? = null,
-): RoadAlert = RoadAlert(id = id, category = category, location = location, reportedAtMillis = reportedAtMillis)
+    subtype: com.razor.drive.model.RoadAlertSubtype = com.razor.drive.model.RoadAlertSubtype.NONE,
+): RoadAlert = RoadAlert(
+    id = id,
+    category = category,
+    location = location,
+    reportedAtMillis = reportedAtMillis,
+    subtype = subtype,
+)
 
 /** A DeFlock camera with plausible values for tests. */
 fun testCamera(

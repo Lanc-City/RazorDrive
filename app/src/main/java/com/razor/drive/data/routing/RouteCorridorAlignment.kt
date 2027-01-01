@@ -6,9 +6,15 @@ import com.razor.drive.model.ManeuverIcon
 import com.razor.drive.model.RouteStep
 import com.razor.drive.model.TrafficCorridor
 import com.razor.drive.model.distanceMiles
+import com.razor.drive.model.instructionFor
+import com.razor.drive.model.maneuverIconFor
+import com.razor.drive.model.shortestAngleDelta
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sin
 
 /** Lowest average distance in meters between a corridor and a turn route that still counts as a match. */
 internal const val CORRIDOR_MATCH_MAX_DEVIATION_METERS = 120.0
@@ -68,6 +74,15 @@ internal fun areNearIdenticalGeometries(
 /** Distance from a maneuver to a corridor vertex that snaps the maneuver onto that vertex. */
 private const val STEP_VERTEX_SNAP_METERS = 20.0
 
+/** Smallest corridor turn at a step location that counts as a real turn for that step. */
+private const val TURN_MISMATCH_MIN_DEGREES = 25.0
+
+/** Distance before a projected maneuver in which a corridor corner can still be its turn. */
+private const val TURN_MATCH_BEHIND_METERS = 20.0
+
+/** Distance after a projected maneuver in which a corridor corner can still be its turn. */
+private const val TURN_MATCH_AHEAD_METERS = 30.0
+
 private const val MAX_DEVIATION_SAMPLES = 96
 private const val METERS_PER_DEGREE_LATITUDE = 111_194.93
 
@@ -90,6 +105,12 @@ internal fun corridorRoute(corridor: TrafficCorridor): DrivingRoute = DrivingRou
  * points become vertices of the route geometry, and each step length is measured along the
  * corridor between its maneuver and the next one. The banner distance, spoken callouts, and
  * off-route turn checks therefore follow the corridor path.
+ *
+ * Turn steps must also agree with the corridor line. A left or right step that lands where the
+ * corridor runs straight is dropped, so the banner never says "Turn left" on a line that goes
+ * straight (for example when the turn route took another street than the corridor). A turn step
+ * that lands on a corridor corner turning the other way takes the corridor's direction, so the
+ * text, the icon, and the drawn line always agree.
  */
 internal fun alignCorridorWithRoute(corridor: TrafficCorridor, route: DrivingRoute): DrivingRoute {
     val geometry = corridor.geometry
@@ -124,10 +145,29 @@ internal fun alignCorridorWithRoute(corridor: TrafficCorridor, route: DrivingRou
         minAlong = max(minAlong, projection.alongMeters)
     }
     val alignedGeometry = mergeProjections(geometry, projections)
-    val alignedSteps = ArrayList<RouteStep>(steps.size)
+    val keptSteps = ArrayList<RouteStep>(steps.size)
+    val keptProjections = ArrayList<StepProjection>(steps.size)
     for (index in steps.indices) {
-        val current = projections[index]
         val step = steps[index]
+        val projection = projections[index]
+        var adjusted = step
+        if (index > 0 && index < steps.lastIndex) {
+            val side = turnSide(step.icon)
+            if (side != 0) {
+                val corridorTurn = corridorTurnNear(geometry, cumulative, projection.alongMeters)
+                if (corridorTurn == 0.0) continue
+                if ((corridorTurn > 0.0) != (side > 0)) {
+                    adjusted = stepWithCorridorTurn(step, corridorTurn)
+                }
+            }
+        }
+        keptSteps += adjusted
+        keptProjections += projection
+    }
+    val alignedSteps = ArrayList<RouteStep>(keptSteps.size)
+    for (index in keptSteps.indices) {
+        val current = keptProjections[index]
+        val step = keptSteps[index]
         if (step.icon == ManeuverIcon.ARRIVE) {
             alignedSteps += step.copy(
                 location = current.point,
@@ -136,7 +176,7 @@ internal fun alignCorridorWithRoute(corridor: TrafficCorridor, route: DrivingRou
             )
             continue
         }
-        val nextAlong = if (index < steps.lastIndex) projections[index + 1].alongMeters else totalMeters
+        val nextAlong = if (index < keptSteps.lastIndex) keptProjections[index + 1].alongMeters else totalMeters
         val stepMeters = (nextAlong - current.alongMeters).coerceAtLeast(0.0)
         alignedSteps += step.copy(
             location = current.point,
@@ -189,6 +229,63 @@ private data class StepProjection(
     val point: GeoPoint,
     val vertexIndex: Int = -1,
 )
+
+/** A step that names a side turn: -1 for left, +1 for right, and 0 for every other step. */
+private fun turnSide(icon: ManeuverIcon): Int = when (icon) {
+    ManeuverIcon.SLIGHT_LEFT, ManeuverIcon.LEFT, ManeuverIcon.SHARP_LEFT -> -1
+    ManeuverIcon.SLIGHT_RIGHT, ManeuverIcon.RIGHT, ManeuverIcon.SHARP_RIGHT -> 1
+    else -> 0
+}
+
+/**
+ * Signed turn in degrees at the nearest corridor corner that turns at least
+ * [TURN_MISMATCH_MIN_DEGREES] within [TURN_MATCH_BEHIND_METERS] before to
+ * [TURN_MATCH_AHEAD_METERS] after [alongMeters]. Positive is a right turn, negative a left turn,
+ * and 0.0 means the corridor runs straight at that point.
+ */
+private fun corridorTurnNear(geometry: List<GeoPoint>, cumulative: DoubleArray, alongMeters: Double): Double {
+    var bestTurn = 0.0
+    var bestDistance = Double.MAX_VALUE
+    for (index in 1 until geometry.lastIndex) {
+        val along = cumulative[index]
+        val distance = abs(along - alongMeters)
+        if (distance > TURN_MATCH_AHEAD_METERS) continue
+        if (along < alongMeters && distance > TURN_MATCH_BEHIND_METERS) continue
+        val incoming = bearingDegrees(geometry[index - 1], geometry[index])
+        val outgoing = bearingDegrees(geometry[index], geometry[index + 1])
+        val turn = shortestAngleDelta(incoming, outgoing)
+        if (abs(turn) < TURN_MISMATCH_MIN_DEGREES) continue
+        if (distance < bestDistance) {
+            bestDistance = distance
+            bestTurn = turn
+        }
+    }
+    return bestTurn
+}
+
+/** Rebuilds a turn step so its text and icon name the direction the corridor line really turns. */
+private fun stepWithCorridorTurn(step: RouteStep, turnDegrees: Double): RouteStep {
+    val magnitude = abs(turnDegrees)
+    val modifier = when {
+        magnitude >= 135.0 -> if (turnDegrees > 0.0) "sharp right" else "sharp left"
+        magnitude >= 45.0 -> if (turnDegrees > 0.0) "right" else "left"
+        else -> if (turnDegrees > 0.0) "slight right" else "slight left"
+    }
+    return step.copy(
+        instruction = instructionFor("turn", modifier, step.roadName),
+        icon = maneuverIconFor("turn", modifier),
+    )
+}
+
+/** Bearing in degrees clockwise from north when leaving [from] toward [to]. */
+private fun bearingDegrees(from: GeoPoint, to: GeoPoint): Double {
+    val lat1 = Math.toRadians(from.latitude)
+    val lat2 = Math.toRadians(to.latitude)
+    val deltaLon = Math.toRadians(to.longitude - from.longitude)
+    val y = sin(deltaLon) * cos(lat2)
+    val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(deltaLon)
+    return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+}
 
 private fun normalizedSteps(steps: List<RouteStep>, destination: GeoPoint): List<RouteStep> {
     if (steps.isEmpty()) return emptyList()

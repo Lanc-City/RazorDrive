@@ -8,7 +8,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -18,15 +17,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
@@ -51,18 +46,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.razor.drive.R
 import com.razor.drive.model.DeFlockCamera
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.RoadAlertSubtype
 import com.razor.drive.model.distanceMiles
 import com.razor.drive.ui.search.formatMiles
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-
-/** Time a tapped alert details card stays open before it dismisses itself. */
-const val ALERT_CARD_AUTO_DISMISS_MILLIS: Long = 10_000L
 
 /** Time a passive compact alert card stays open before it dismisses itself. */
 const val PASSIVE_ALERT_CARD_AUTO_DISMISS_MILLIS: Long = 8_000L
@@ -79,43 +73,46 @@ fun alertCategoryTitleRes(category: RoadAlertCategory): Int = when (category) {
     RoadAlertCategory.TRAFFIC_JAM -> R.string.alert_title_traffic_jam
 }
 
+/** Title shown in an alert card for [details], using the specific subtype label when known. */
+@StringRes
+fun alertDetailsTitleRes(details: AlertDetails): Int = when (details.subtype) {
+    RoadAlertSubtype.CAR_STOPPED -> R.string.alert_title_car_stopped
+    RoadAlertSubtype.POLICE_WITH_MOBILE_CAMERA -> R.string.alert_title_mobile_police_camera
+    RoadAlertSubtype.NONE -> alertCategoryTitleRes(details.category)
+}
+
 /**
- * Full Waze-style details card for a live road report tapped on the map.
+ * Shared Waze-style details card for every live road report tapped on the map: road closure,
+ * police, hazard or stopped car, traffic jam, roadworks, crash, and speed camera.
  *
- * The card sits near the top of the screen so the map spotlight and bottom controls stay clear.
- * On the left it shows the alert type, distance, road name with optional cross-street or landmark
- * context, and the report age with optional reporter attribution. On the right a circular category
- * badge sits above an interactive thumbs-up pill that shows the confirmation count, and a close
- * button at the top-right corner dismisses the card early. A thin progress bar along the bottom
- * edge counts down until the card dismisses itself. The card uses the active light, dark, or
- * Dynamic Color scheme, keeps a 1 dp outline, and consumes taps so they never reach the map below.
+ * Title, badge icon and color, distance, road name with optional cross-street or landmark
+ * context, report description, and the report age with optional reporter attribution all come
+ * from one [AlertCardState] built from the report model. The street and location line stays on one
+ * line with ellipsis overflow, and a slim footer row under a full-width divider aligns the report
+ * age and reporter with the action pills. The Not there pill shows only on road closure cards;
+ * every other type keeps just the thumbs-up pill. The card has no close button and no auto-dismiss
+ * timer: it stays open until the user taps outside it, picks another report, or marks it Not there.
+ * Taps on the card surface are consumed so they never reach the map below.
  *
  * @param details Report to show.
  * @param userLocation Current device location for the distance, or null when no fix exists.
- * @param onDismiss Called when the user closes the card or its timer runs out.
  * @param modifier Modifier for the card.
  * @param thumbsUpActive True when the driver already confirmed this alert.
  * @param onThumbsUpClick Called when the driver taps the thumbs-up pill.
+ * @param onNotThereClick Called when the driver taps the Not there pill.
  * @param nowMillis Clock used for the relative report age.
- * @param autoDismissMillis Time until the card dismisses itself and the progress bar runs out.
  */
 @Composable
 fun AlertDetailsCard(
     details: AlertDetails,
     userLocation: GeoPoint?,
-    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     thumbsUpActive: Boolean = false,
     onThumbsUpClick: () -> Unit = {},
+    onNotThereClick: () -> Unit = {},
     nowMillis: Long = System.currentTimeMillis(),
-    autoDismissMillis: Long = ALERT_CARD_AUTO_DISMISS_MILLIS,
 ) {
-    val distanceText = userLocation?.let { location -> formatMiles(details.distanceMilesFrom(location)) }
-    val locationLine = details.contextLine()
-    val attributionText = formatReportAttribution(details.reportedAtMillis, details.reporter, nowMillis)
-    val badgeColor = alertBadgeColor(details)
-    val progress = remember { mutableFloatStateOf(1f) }
-    CardAutoDismiss(details.id, autoDismissMillis, progress, onDismiss)
+    val state = details.toCardState(userLocation, nowMillis, thumbsUpActive)
 
     Surface(
         modifier = modifier
@@ -127,92 +124,100 @@ fun AlertDetailsCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         shadowElevation = 8.dp,
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 4.dp, end = 4.dp)
-                    .size(40.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = stringResource(R.string.alert_details_dismiss),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+        Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 18.dp, top = 16.dp, end = 16.dp, bottom = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(start = 16.dp, top = 14.dp, end = 16.dp),
+                verticalAlignment = Alignment.Top,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = stringResource(alertCategoryTitleRes(details.category)),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Medium,
+                        text = stringResource(state.titleRes),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 20.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (distanceText != null) {
+                    if (state.distanceText != null) {
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = stringResource(R.string.alert_distance_away, distanceText),
+                            text = stringResource(R.string.alert_distance_away, state.distanceText),
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
+                            lineHeight = 28.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (locationLine != null) {
-                        Spacer(Modifier.height(4.dp))
+                    if (state.locationLine != null) {
+                        Spacer(Modifier.height(3.dp))
                         Text(
-                            text = locationLine,
-                            style = MaterialTheme.typography.bodyLarge,
+                            text = state.locationLine,
+                            style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium,
+                            lineHeight = 18.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (state.detailText != null) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = state.detailText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            lineHeight = 18.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (attributionText != null) {
-                        Spacer(Modifier.height(10.dp))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = attributionText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
-                Spacer(Modifier.width(14.dp))
-                Column(
-                    modifier = Modifier.padding(top = 30.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    ReportBadge(
-                        color = badgeColor,
-                        iconRes = alertPinIconRes(details.category),
-                        size = 76.dp,
-                        iconSize = 38.dp,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    ThumbsUpPill(
-                        count = details.thumbsUpCount,
-                        active = thumbsUpActive,
-                        onClick = onThumbsUpClick,
-                    )
-                }
+                Spacer(Modifier.width(12.dp))
+                ReportBadge(
+                    color = state.badgeColor,
+                    iconRes = state.iconRes,
+                    size = 64.dp,
+                    iconSize = 32.dp,
+                )
             }
-            AlertProgressBar(
-                progress = { progress.floatValue },
-                color = Color(badgeColor),
-                modifier = Modifier.align(Alignment.BottomStart),
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
             )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, top = 6.dp, end = 12.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (state.attributionText != null) {
+                    Text(
+                        text = state.attributionText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        lineHeight = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (state.showNotThere) {
+                    Spacer(Modifier.width(8.dp))
+                    NotTherePill(onClick = onNotThereClick)
+                }
+                Spacer(Modifier.width(8.dp))
+                ThumbsUpPill(
+                    count = state.thumbsUpCount,
+                    active = state.thumbsUpActive,
+                    onClick = onThumbsUpClick,
+                )
+            }
         }
     }
 }
@@ -245,10 +250,7 @@ fun CompactAlertDetailsCard(
     nowMillis: Long = System.currentTimeMillis(),
     autoDismissMillis: Long = PASSIVE_ALERT_CARD_AUTO_DISMISS_MILLIS,
 ) {
-    val distanceText = userLocation?.let { location -> formatMiles(details.distanceMilesFrom(location)) }
-    val locationLine = details.contextLine()
-    val attributionText = formatReportAttribution(details.reportedAtMillis, details.reporter, nowMillis)
-    val badgeColor = alertBadgeColor(details)
+    val state = details.toCardState(userLocation, nowMillis, thumbsUpActive)
     val progress = remember { mutableFloatStateOf(1f) }
     CardAutoDismiss(details.id, autoDismissMillis, progress, onDismiss)
 
@@ -270,8 +272,8 @@ fun CompactAlertDetailsCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ReportBadge(
-                    color = badgeColor,
-                    iconRes = alertPinIconRes(details.category),
+                    color = state.badgeColor,
+                    iconRes = state.iconRes,
                     size = 38.dp,
                     iconSize = 20.dp,
                 )
@@ -279,17 +281,17 @@ fun CompactAlertDetailsCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = stringResource(alertCategoryTitleRes(details.category)),
+                            text = stringResource(state.titleRes),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (distanceText != null) {
+                        if (state.distanceText != null) {
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = stringResource(R.string.alert_distance_away, distanceText),
+                                text = stringResource(R.string.alert_distance_away, state.distanceText),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary,
@@ -298,18 +300,18 @@ fun CompactAlertDetailsCard(
                             )
                         }
                     }
-                    if (locationLine != null) {
+                    if (state.locationLine != null) {
                         Text(
-                            text = locationLine,
+                            text = state.locationLine,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (attributionText != null) {
+                    if (state.attributionText != null) {
                         Text(
-                            text = attributionText,
+                            text = state.attributionText,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -319,15 +321,15 @@ fun CompactAlertDetailsCard(
                 }
                 Spacer(Modifier.width(8.dp))
                 ThumbsUpPill(
-                    count = details.thumbsUpCount,
-                    active = thumbsUpActive,
+                    count = state.thumbsUpCount,
+                    active = state.thumbsUpActive,
                     onClick = onThumbsUpClick,
                     compact = true,
                 )
             }
             AlertProgressBar(
                 progress = { progress.floatValue },
-                color = Color(badgeColor),
+                color = Color(state.badgeColor),
                 modifier = Modifier.align(Alignment.BottomStart),
             )
         }
@@ -337,19 +339,19 @@ fun CompactAlertDetailsCard(
 /**
  * Pop-up card for one DeFlock license plate reader selected on the map.
  *
- * Shows the camera badge and title, the operator when OpenStreetMap lists one, the distance from
- * the user in miles, what the camera is, and a close button. Taps on the card itself are consumed,
- * so they never reach the map below.
+ * Shows the camera badge and title, the operator when OpenStreetMap lists one, and the distance
+ * from the user in miles. The card has no close button and no auto-dismiss timer: it stays open
+ * until the user taps the map outside it or picks another alert or camera. Taps on the card itself
+ * are consumed, so they never reach the map below.
  *
  * @param camera Camera to show.
  * @param userLocation Current device location for the distance line, or null when no fix exists.
- * @param onDismiss Called when the user closes the card.
+ * @param modifier Modifier for the card.
  */
 @Composable
 fun CameraDetailsCard(
     camera: DeFlockCamera,
     userLocation: GeoPoint?,
-    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val distanceText = userLocation?.let { location ->
@@ -362,14 +364,11 @@ fun CameraDetailsCard(
         subtitle = camera.operatorName?.takeIf { it.isNotBlank() }
             ?: stringResource(R.string.camera_deflock_subtitle),
         metaText = distanceText,
-        note = stringResource(R.string.camera_deflock_note),
-        dismissDescription = stringResource(R.string.camera_details_dismiss),
-        onDismiss = onDismiss,
         modifier = modifier,
     )
 }
 
-/** Shared layout of the camera card: colored badge, title, subtitle, meta, note, close button. */
+/** Shared layout of the camera card: colored badge, title, operator, and distance. */
 @Composable
 private fun ReportCard(
     badgeColor: Int,
@@ -377,9 +376,6 @@ private fun ReportCard(
     title: String,
     subtitle: String?,
     metaText: String,
-    note: String?,
-    dismissDescription: String,
-    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -393,25 +389,31 @@ private fun ReportCard(
         shadowElevation = 8.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 16.dp, top = 14.dp, end = 4.dp, bottom = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 12.dp),
             verticalAlignment = Alignment.Top,
         ) {
             ReportBadge(color = badgeColor, iconRes = badgeIconRes)
-            Spacer(Modifier.width(14.dp))
+            Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 20.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (subtitle != null) {
+                    Spacer(Modifier.height(1.dp))
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        lineHeight = 18.sp,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -420,34 +422,13 @@ private fun ReportCard(
                     Text(
                         text = metaText,
                         style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
+                        lineHeight = 18.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (note != null) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = note,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                TextButton(
-                    onClick = onDismiss,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.padding(top = 2.dp),
-                ) {
-                    Text(text = stringResource(R.string.alert_details_confirm))
-                }
-            }
-            IconButton(onClick = onDismiss) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = dismissDescription,
-                )
             }
         }
     }
@@ -474,6 +455,32 @@ private fun ReportBadge(
             contentDescription = null,
             tint = Color.White,
             modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+/** "Not there" pill that reports the alert as gone, styled with the active color scheme. */
+@Composable
+private fun NotTherePill(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val description = stringResource(R.string.alert_details_not_there)
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
+        Text(
+            text = description,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            modifier = Modifier
+                .clearAndSetSemantics { contentDescription = description }
+                .padding(horizontal = 12.dp, vertical = 7.dp),
         )
     }
 }
@@ -514,15 +521,15 @@ private fun ThumbsUpPill(
                     selected = active
                 }
                 .padding(
-                    horizontal = if (compact) 10.dp else 14.dp,
-                    vertical = if (compact) 7.dp else 9.dp,
+                    horizontal = if (compact) 10.dp else 12.dp,
+                    vertical = 7.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_thumb_up),
                 contentDescription = null,
-                modifier = Modifier.size(if (compact) 16.dp else 20.dp),
+                modifier = Modifier.size(if (compact) 16.dp else 18.dp),
             )
             Spacer(Modifier.width(6.dp))
             Text(
@@ -604,14 +611,6 @@ private fun reportCardColor(): Color {
     }
 }
 
-private fun alertBadgeColor(details: AlertDetails): Int =
-    if (details.category == RoadAlertCategory.TRAFFIC_JAM) {
-        jamColorArgb(details.jamLevel ?: DEFAULT_JAM_LEVEL)
-    } else {
-        alertPinColor(details.category)
-    }
-
 private val CardShape = RoundedCornerShape(24.dp)
 private val CompactCardShape = RoundedCornerShape(20.dp)
-private const val DEFAULT_JAM_LEVEL = 3
 private const val NANOS_PER_MILLI = 1_000_000.0

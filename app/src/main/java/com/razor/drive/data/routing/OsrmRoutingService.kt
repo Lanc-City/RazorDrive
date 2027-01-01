@@ -14,6 +14,8 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
@@ -38,6 +40,23 @@ interface RoutingService {
         originHeadingDegrees: Float? = null,
         preferences: RoutePreferences = RoutePreferences(),
     ): List<DrivingRoute>
+
+    /**
+     * Streams the route options as the route sources answer, for callers that can show a usable
+     * route before every source has replied. The default implementation emits the single final
+     * list from [drivingRoutes]. A service that combines several sources may send a first list
+     * with the routes already known (for example a live corridor line without steps) and a later
+     * list with the turn steps added. Every emitted list holds the same fastest-first options and
+     * the last one matches [drivingRoutes]. Errors are thrown where [drivingRoutes] throws.
+     */
+    fun drivingRouteUpdates(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        originHeadingDegrees: Float? = null,
+        preferences: RoutePreferences = RoutePreferences(),
+    ): Flow<List<DrivingRoute>> = flow {
+        emit(drivingRoutes(origin, destination, originHeadingDegrees, preferences))
+    }
 }
 
 /**
@@ -82,7 +101,9 @@ class OsrmRoutingService(
         }
         // Some servers reject the bearings or exclude option. Try each reduced form in turn so
         // rerouting keeps the origin heading and avoidance options whenever the server accepts
-        // them, and still works without the rejected option.
+        // them, and still works without the rejected option. Only an HTTP 400 rejection moves on
+        // to the next form: a network error or timeout would repeat on every reduced URL and
+        // stall the reroute, so it is reported at once for the other turn engine to cover.
         val candidates = buildList {
             if (bearings != null) {
                 add(excluded.newBuilder().addQueryParameter("bearings", bearings).build())
@@ -98,11 +119,16 @@ class OsrmRoutingService(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                if (!isRejectedOptionError(error)) throw error
                 lastError = error
             }
         }
         throw lastError ?: IOException("OSRM request failed")
     }
+
+    /** True when the server answered HTTP 400, meaning it rejected one of the routing options. */
+    private fun isRejectedOptionError(error: Exception): Boolean =
+        error is IOException && error.message?.startsWith("HTTP 400 ") == true
 
     private fun format(value: Double): String = String.format(Locale.US, "%.6f", value)
 

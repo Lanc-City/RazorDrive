@@ -7,7 +7,6 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -20,7 +19,7 @@ import okhttp3.Response
 /** Small HTTP helper shared by the place search and routing services. */
 class JsonHttpClient(
     private val client: OkHttpClient,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    @Suppress("unused") private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     /**
      * Performs a GET request for [url] with extra [headers] and returns the response body. When
@@ -37,7 +36,31 @@ class JsonHttpClient(
             .url(url)
             .apply { headers.forEach { (name, value) -> header(name, value) } }
             .build()
-        val call = client.newCall(request)
+        return awaitBody(client.newCall(request), url, timeoutMillis)
+    }
+
+    /**
+     * Performs a POST request with [jsonBody], sent as [contentType], and extra [headers] for [url]
+     * and returns the response body. The HTTP call is cancelled when the caller is cancelled, so a
+     * timed-out or abandoned request does not keep the caller waiting for the socket timeout.
+     * Throws [IOException] on failure without writing request headers to the message.
+     */
+    suspend fun post(
+        url: HttpUrl,
+        jsonBody: String,
+        headers: Map<String, String> = emptyMap(),
+        contentType: String = JSON_CONTENT_TYPE,
+    ): String {
+        val request = Request.Builder()
+            .url(url)
+            .post(jsonBody.toRequestBody(contentType.toMediaType()))
+            .apply { headers.forEach { (name, value) -> header(name, value) } }
+            .build()
+        return awaitBody(client.newCall(request), url)
+    }
+
+    /** Runs [call] off the caller thread and returns its body; cancelling the caller cancels [call]. */
+    private suspend fun awaitBody(call: Call, url: HttpUrl, timeoutMillis: Long? = null): String {
         if (timeoutMillis != null) call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
         return suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
@@ -63,31 +86,6 @@ class JsonHttpClient(
             })
         }
     }
-
-    /**
-     * Performs a POST request with [jsonBody], sent as [contentType], and extra [headers] for [url]
-     * and returns the response body. Throws [IOException] on failure without writing request
-     * headers to the message.
-     */
-    suspend fun post(
-        url: HttpUrl,
-        jsonBody: String,
-        headers: Map<String, String> = emptyMap(),
-        contentType: String = JSON_CONTENT_TYPE,
-    ): String =
-        withContext(ioDispatcher) {
-            val request = Request.Builder()
-                .url(url)
-                .post(jsonBody.toRequestBody(contentType.toMediaType()))
-                .apply { headers.forEach { (name, value) -> header(name, value) } }
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("HTTP ${response.code} from ${url.host}")
-                }
-                response.body?.string() ?: throw IOException("Empty response from ${url.host}")
-            }
-        }
 
     companion object {
         private const val JSON_CONTENT_TYPE = "application/json; charset=utf-8"

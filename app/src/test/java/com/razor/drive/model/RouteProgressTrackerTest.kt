@@ -189,6 +189,23 @@ class RouteProgressTrackerTest {
     }
 
     @Test
+    fun update_withoutAdvancingTraveled_keepsProgressFrozenAndStillReportsDistance() {
+        val tracker = RouteProgressTracker(route())
+        tracker.update(north(200.0), speedMph = 0f)
+
+        val frozen = tracker.update(east(60.0, from = north(420.0)), speedMph = 20f, advanceTraveled = false)
+
+        assertEquals("progress must stay where the driver left the route", 200.0, frozen.traveledMeters, 0.5)
+        assertEquals(800.0, frozen.remainingDistanceMeters, 1.0)
+        assertEquals(300.0, frozen.distanceToStepMeters, 0.5)
+        assertEquals("the fix is still matched against the route line", 60.0, frozen.distanceFromRouteMeters, 1.0)
+
+        // The next advancing fix moves forward from the frozen point, not from the frozen fix.
+        val resumed = tracker.update(north(420.0), speedMph = 20f)
+        assertEquals(420.0, resumed.traveledMeters, 1.0)
+    }
+
+    @Test
     fun offRouteFix_keepsProgressAndReportsDistanceAndHeading() {
         val tracker = RouteProgressTracker(route())
 

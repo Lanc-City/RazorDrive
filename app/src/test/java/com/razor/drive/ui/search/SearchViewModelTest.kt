@@ -21,6 +21,7 @@ import com.razor.drive.model.SearchFailure
 import com.razor.drive.model.SearchProvider
 import com.razor.drive.testPlace
 import com.razor.drive.testRoute
+import com.razor.drive.ui.navigation.FinalApproachPolicy
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
@@ -1742,6 +1743,148 @@ class SearchViewModelTest {
         )
     }
 
+    /** A fast 800 m route that runs back south from [start], like a wrong-way corridor option. */
+    private fun southboundRerouteFrom(start: GeoPoint, id: String = "wrong-way"): DrivingRoute =
+        rerouteRouteFrom(start, id).copy(
+            durationSeconds = 30.0,
+            geometry = listOf(start, northOf(start, -400.0), northOf(start, -800.0)),
+            steps = rerouteRouteFrom(start, id).steps.map { step ->
+                step.copy(location = GeoPoint(2 * start.latitude - step.location.latitude, step.location.longitude))
+            },
+        )
+
+    @Test
+    fun reroute_staleOptionsAreHeldBackAndRetriedFromTheNewestFixWithoutTheFullCooldown() = runTest(dispatcher) {
+        startNorthRoute()
+        val gate = CompletableDeferred<Unit>()
+        val off = eastOf(routeStart, 16.0)
+        routing.beforeReturn = { gate.await() }
+        routing.routes = listOf(rerouteRouteFrom(off))
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        runCurrent()
+        assertEquals(2, routing.calls.size)
+        val beforePreview = (viewModel.routeState.value as RouteUiState.Ready).preview
+
+        // The driver keeps moving east while the request is in flight. The reply was computed
+        // from the old fix, so its line is now 30 m away and must not be shown.
+        val moved = eastOf(off, 30.0)
+        viewModel.onUserLocationFix(fixAt(moved, heading = 90f, speedMph = 22f))
+        gate.complete(Unit)
+        runCurrent()
+
+        val waiting = viewModel.navigationState.value!!
+        assertTrue("the driver stays off-route while a stale reply is held back", waiting.isOffRoute)
+        assertNull("no stale step is shown", waiting.step)
+        val heldPreview = (viewModel.routeState.value as RouteUiState.Ready).preview
+        assertEquals("the old route line stays selected", "route-0", heldPreview.selectedRouteId)
+        assertEquals("no overview refit from a held-back reply", beforePreview.requestId, heldPreview.requestId)
+        assertEquals("the held-back reply sends no new request by itself", 2, routing.calls.size)
+
+        // A fresh reply is only a short pause away, not the 8 s failure cooldown.
+        routing.beforeReturn = null
+        val newer = eastOf(off, 36.0)
+        routing.routes = listOf(rerouteRouteFrom(newer))
+        advanceTimeBy(REROUTE_RETRY_MILLIS + 1)
+        runCurrent()
+        assertTrue(
+            "the retry must not wait for the full cooldown, at ${testScheduler.currentTime} ms",
+            testScheduler.currentTime < REROUTE_COOLDOWN_MILLIS,
+        )
+        assertEquals("no request before the next off-route fix", 2, routing.calls.size)
+        viewModel.onUserLocationFix(fixAt(newer, heading = 90f, speedMph = 22f))
+        runCurrent()
+
+        assertEquals("a fresh request starts from the newest fix", 3, routing.calls.size)
+        assertEquals(newer, routing.calls[2].first)
+        val resumed = viewModel.navigationState.value!!
+        assertFalse(resumed.isOffRoute)
+        assertEquals("Turn left onto New Avenue", resumed.step!!.instruction)
+        assertEquals("reroute-0", (viewModel.routeState.value as RouteUiState.Ready).preview.selectedRouteId)
+    }
+
+    @Test
+    fun reroute_wrongWayOption_isHeldBackAndOnlyAFittingOptionIsShown() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+
+        // Two fixes 16 m beside the line with the route heading confirm off-route.
+        viewModel.onUserLocationFix(fixAt(off, heading = 0f, speedMph = 20f))
+        runCurrent()
+        assertEquals(1, routing.calls.size)
+
+        val wrongWay = southboundRerouteFrom(off)
+        val fitting = rerouteRouteFrom(off)
+        routing.routes = listOf(wrongWay, fitting)
+        viewModel.onUserLocationFix(fixAt(off, heading = 0f, speedMph = 20f))
+        runCurrent()
+
+        assertEquals(2, routing.calls.size)
+        val navigation = viewModel.navigationState.value!!
+        assertFalse("a fitting option ends the rerouting state", navigation.isOffRoute)
+        assertEquals("Turn left onto New Avenue", navigation.step!!.instruction)
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals(
+            "the faster route that heads back south is not offered to a driver going north",
+            "reroute-0",
+            ready.preview.selectedRouteId,
+        )
+        assertEquals(listOf("reroute-0"), ready.preview.routes.map { it.id })
+    }
+
+    @Test
+    fun slowOrLooseFix_keepsGuidanceAndAcceptsTheRerouteReply() = runTest(dispatcher) {
+        startNorthRoute()
+
+        // Parked beside the line with a 30 m accuracy radius: three fixes 20 m off the line are
+        // inside the fix's own error, so guidance stays on route and the line stays shown.
+        val beside = eastOf(northOf(routeStart, 100.0), 20.0)
+        repeat(3) {
+            viewModel.onUserLocationFix(fixAt(beside, heading = 0f, speedMph = 1f).copy(accuracyMeters = 30f))
+            runCurrent()
+            val state = viewModel.navigationState.value!!
+            assertFalse("a loose fix inside its accuracy must not confirm off-route", state.isOffRoute)
+            assertEquals("Turn right onto 2nd Street", state.step!!.instruction)
+        }
+        assertEquals("no reroute for a loose fix inside its accuracy", 1, routing.calls.size)
+
+        // 35 m off the line at 1 mph, outside its 30 m error circle: a parked or crawling car
+        // cannot drive off the route, so the line and banner stay shown.
+        val off = eastOf(routeStart, 35.0)
+        repeat(3) {
+            viewModel.onUserLocationFix(fixAt(off, heading = 0f, speedMph = 1f).copy(accuracyMeters = 30f))
+            runCurrent()
+            val state = viewModel.navigationState.value!!
+            assertFalse("a fix at 1 mph must not confirm off-route", state.isOffRoute)
+            assertEquals("Turn right onto 2nd Street", state.step!!.instruction)
+        }
+        assertEquals("no reroute while the car is parked off the line", 1, routing.calls.size)
+
+        // At 20 mph the second fix past the threshold confirms off-route and starts a reroute.
+        val gate = CompletableDeferred<Unit>()
+        routing.beforeReturn = { gate.await() }
+        routing.routes = listOf(rerouteRouteFrom(off))
+        viewModel.onUserLocationFix(fixAt(off, heading = 0f, speedMph = 20f).copy(accuracyMeters = 30f))
+        assertFalse("one moving fix past the threshold is not enough", viewModel.navigationState.value!!.isOffRoute)
+        viewModel.onUserLocationFix(fixAt(off, heading = 0f, speedMph = 20f).copy(accuracyMeters = 30f))
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+        runCurrent()
+        assertEquals(2, routing.calls.size)
+
+        // The car stops while the request is in flight and its fix sits 25 m beside the reply's
+        // line with a sharp 10 m accuracy reading. A crawling car has no heading to judge, so
+        // the reply must be shown, not held back and left on "Rerouting…".
+        val drifted = eastOf(off, 25.0)
+        viewModel.onUserLocationFix(fixAt(drifted, heading = 0f, speedMph = 1f).copy(accuracyMeters = 10f))
+        gate.complete(Unit)
+        runCurrent()
+        routing.beforeReturn = null
+
+        val recovered = viewModel.navigationState.value!!
+        assertFalse("a reply while the car is crawling ends the rerouting state", recovered.isOffRoute)
+        assertEquals("Turn left onto New Avenue", recovered.step!!.instruction)
+        assertEquals("reroute-0", (viewModel.routeState.value as RouteUiState.Ready).preview.selectedRouteId)
+    }
+
     /** A fresh 800 m route with a left turn, starting at [start], in the style of an OSRM reroute. */
     private fun rerouteRouteFrom(start: GeoPoint, id: String = "reroute-0"): DrivingRoute {
         val turn = northOf(start, 400.0)
@@ -1897,6 +2040,32 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun finalApproach_offRouteJitterInsideNearDestinationGateDoesNotReroute() = runTest(dispatcher) {
+        routing.routes = listOf(routeWithSteps("route-0"))
+        viewModel.onUserLocationChanged(routeStart)
+        selectPlace(testPlace())
+        runCurrent()
+        viewModel.onStartNavigation()
+
+        // 200 m from the destination is inside the ~800 ft near-destination gate.
+        val nearEnd = northOf(routeStart, 1000.0)
+        val jitter1 = eastOf(nearEnd, 80.0)
+        val jitter2 = eastOf(northOf(routeStart, 1010.0), 82.0)
+        viewModel.onUserLocationFix(fixAt(jitter1, heading = 90f, speedMph = 22f))
+        viewModel.onUserLocationFix(fixAt(jitter2, heading = 90f, speedMph = 22f))
+        runCurrent()
+
+        val state = viewModel.navigationState.value!!
+        assertFalse("GPS jitter inside the final approach gate must not reroute", state.isOffRoute)
+        assertNotNull("the active maneuver step stays visible", state.step)
+        assertEquals("no reroute request is sent near the destination", 1, routing.calls.size)
+        assertTrue(
+            "the fix is inside the gate",
+            state.remainingDistanceMeters <= FinalApproachPolicy.NEAR_DESTINATION_METERS,
+        )
+    }
+
+    @Test
     fun goingStraightPastTurn_confirmsOffRouteUnder50FeetAndReroutesFromThatFix() = runTest(dispatcher) {
         routing.routes = listOf(turningRoute())
         viewModel.onUserLocationChanged(routeStart)
@@ -2030,9 +2199,10 @@ class SearchViewModelTest {
         assertEquals(2, routing.calls.size)
 
         // More off-route fixes while the request is in flight must not start another request.
-        viewModel.onUserLocationFix(fixAt(eastOf(routeStart, 24.0), heading = 90f))
+        // The driver keeps moving north along the road the new route will follow.
+        viewModel.onUserLocationFix(fixAt(northOf(off, 16.0), heading = 0f))
         runCurrent()
-        viewModel.onUserLocationFix(fixAt(eastOf(routeStart, 32.0), heading = 90f))
+        viewModel.onUserLocationFix(fixAt(northOf(off, 32.0), heading = 0f))
         runCurrent()
         assertEquals(2, routing.calls.size)
         assertTrue(viewModel.navigationState.value!!.isOffRoute)
@@ -2160,8 +2330,8 @@ class SearchViewModelTest {
         routing.routes = (0..3).map { index ->
             rerouteRouteFrom(off, id = "reroute-$index").copy(
                 durationSeconds = 80.0 + index * 10.0,
-                geometry = listOf(off, northOf(off, 400.0), northOf(off, 800.0)).map { point ->
-                    GeoPoint(point.latitude, point.longitude + index * 0.01)
+                geometry = listOf(off, northOf(off, 400.0), northOf(off, 800.0)).mapIndexed { pointIndex, point ->
+                    if (pointIndex == 0) point else GeoPoint(point.latitude, point.longitude + index * 0.01)
                 },
             )
         }
@@ -2242,5 +2412,230 @@ class SearchViewModelTest {
         routing.beforeReturn = null
         assertFalse(viewModel.navigationState.value!!.isOffRoute)
         assertNotNull(viewModel.navigationState.value!!.step)
+    }
+
+    @Test
+    fun reroute_showsCorridorRouteAtOnce_thenAddsTurnStepsWhenTheyArrive() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+        val full = rerouteRouteFrom(off, id = "corridor-0")
+        val corridorOnly = full.copy(steps = emptyList())
+        val stepsGate = CompletableDeferred<Unit>()
+        routing.updates = listOf(
+            null to listOf(corridorOnly),
+            stepsGate to listOf(full),
+        )
+        val spokenBefore = voice.spoken.size
+
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+        assertNull(viewModel.navigationState.value!!.step)
+
+        runCurrent()
+        // The corridor line is on the map at once, before the turn steps arrive.
+        val early = viewModel.navigationState.value!!
+        assertFalse("the corridor route ends the rerouting state", early.isOffRoute)
+        assertNull("the corridor route has no steps yet", early.step)
+        assertEquals(800.0, early.remainingDistanceMeters, 5.0)
+        assertEquals(2, routing.calls.size)
+        val earlyReady = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals("corridor-0", earlyReady.preview.selectedRouteId)
+        assertTrue(earlyReady.preview.selectedRoute.steps.isEmpty())
+        assertEquals("no voice guidance before the steps are known", spokenBefore, voice.spoken.size)
+
+        // The driver keeps moving along the new line while the steps are still on their way.
+        viewModel.onUserLocationFix(fixAt(northOf(off, 100.0), heading = 0f, speedMph = 25f))
+        val moving = viewModel.navigationState.value!!
+        assertFalse(moving.isOffRoute)
+        assertNull(moving.step)
+        assertEquals(700.0, moving.remainingDistanceMeters, 10.0)
+
+        stepsGate.complete(Unit)
+        runCurrent()
+        routing.updates = null
+
+        // The steps are added to the same shown route, keeping its progress and the line.
+        val withSteps = viewModel.navigationState.value!!
+        assertFalse(withSteps.isOffRoute)
+        assertEquals("Turn left onto New Avenue", withSteps.step!!.instruction)
+        assertEquals(300.0, withSteps.distanceToStepMeters, 10.0)
+        assertEquals(700.0, withSteps.remainingDistanceMeters, 10.0)
+        assertEquals("the shown corridor progress is kept", moving.traveledMeters, withSteps.traveledMeters, 10.0)
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals("the same corridor option stays selected", "corridor-0", ready.preview.selectedRouteId)
+        assertEquals(listOf("new-step-0", "new-step-1", "new-step-2"), ready.preview.selectedRoute.steps.map { it.id })
+        val spoken = voice.spoken.last()
+        assertTrue(
+            "the first new maneuver is spoken once the steps arrive, was '${spoken.text}'",
+            spoken.text.contains("turn left onto New Avenue"),
+        )
+    }
+
+    @Test
+    fun reroute_lateStepsAfterLeavingTheNewLine_doNotClearTheNewOffRouteState() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+        val full = rerouteRouteFrom(off, id = "corridor-0")
+        val stepsGate = CompletableDeferred<Unit>()
+        routing.updates = listOf(
+            null to listOf(full.copy(steps = emptyList())),
+            stepsGate to listOf(full),
+        )
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        runCurrent()
+        assertFalse(viewModel.navigationState.value!!.isOffRoute)
+
+        // The driver turns off the new corridor line while the turn steps are still in flight.
+        viewModel.onUserLocationFix(fixAt(eastOf(off, 16.0), heading = 90f, speedMph = 22f))
+        assertTrue("leaving the new line starts another reroute", viewModel.navigationState.value!!.isOffRoute)
+        assertNull(viewModel.navigationState.value!!.step)
+
+        stepsGate.complete(Unit)
+        runCurrent()
+        routing.updates = null
+        val afterLateSteps = viewModel.navigationState.value!!
+        assertTrue("late steps must not clear the newer off-route state", afterLateSteps.isOffRoute)
+        assertNull(afterLateSteps.step)
+    }
+
+    @Test
+    fun reroute_leavingAStreamedRoute_startsAFreshRequestWithoutWaitingForItsTurnSteps() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+        val full = rerouteRouteFrom(off, id = "corridor-0")
+        val stepsGate = CompletableDeferred<Unit>()
+        routing.updates = listOf(
+            null to listOf(full.copy(steps = emptyList())),
+            stepsGate to listOf(full),
+        )
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        runCurrent()
+        assertFalse("the corridor line goes on screen at once", viewModel.navigationState.value!!.isOffRoute)
+        assertEquals(2, routing.calls.size)
+
+        // The driver leaves the streamed line before its turn steps have arrived.
+        val moved = eastOf(off, 36.0)
+        routing.updates = null
+        routing.routes = listOf(rerouteRouteFrom(moved, id = "corridor-1"))
+        viewModel.onUserLocationFix(fixAt(moved, heading = 90f, speedMph = 22f))
+        runCurrent()
+
+        assertEquals("the stale stream is dropped and a fresh request starts at once", 3, routing.calls.size)
+        assertEquals(moved, routing.calls[2].first)
+        val ready = viewModel.routeState.value as RouteUiState.Ready
+        assertEquals("corridor-1", ready.preview.selectedRouteId)
+        val navigation = viewModel.navigationState.value!!
+        assertFalse(navigation.isOffRoute)
+        assertEquals("Turn left onto New Avenue", navigation.step!!.instruction)
+
+        // The turn steps of the route the driver left never come back.
+        stepsGate.complete(Unit)
+        runCurrent()
+        assertEquals("corridor-1", (viewModel.routeState.value as RouteUiState.Ready).preview.selectedRouteId)
+        assertEquals("Turn left onto New Avenue", viewModel.navigationState.value!!.step!!.instruction)
+    }
+
+    @Test
+    fun coarseFixDuringNavigation_isIgnoredForProgressAndOffRoute() = runTest(dispatcher) {
+        startNorthRoute()
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 200.0), heading = 0f, speedMph = 25f))
+        val before = viewModel.navigationState.value!!
+        assertEquals(200.0, before.traveledMeters, 5.0)
+        assertEquals(1000.0, before.remainingDistanceMeters, 6.0)
+        assertEquals("Turn right onto 2nd Street", before.step!!.instruction)
+
+        // A 150 m-accuracy fix far ahead and off the line must not move progress or start a reroute.
+        val coarse = eastOf(northOf(routeStart, 560.0), 80.0)
+        viewModel.onUserLocationFix(
+            UserLocation(coordinate = coarse, accuracyMeters = 150f, speedMph = 25f, headingDegrees = 90f),
+        )
+        runCurrent()
+
+        val after = viewModel.navigationState.value!!
+        assertFalse(after.isOffRoute)
+        assertEquals("a coarse fix must not advance route progress", before.traveledMeters, after.traveledMeters, 0.0)
+        assertEquals(before.step, after.step)
+        assertEquals(before.remainingDistanceMeters, after.remainingDistanceMeters, 0.0)
+        assertEquals("a coarse fix must not start a reroute", 1, routing.calls.size)
+    }
+
+    @Test
+    fun offRoute_whenReroutesFail_progressStaysFrozenAndRejoinUsesTheRealPosition() = runTest(dispatcher) {
+        startNorthRoute()
+        routing.error = IOException("offline")
+
+        // Drive north along a parallel street 16 m east of the route. The first fix is still on
+        // route; the second confirms off-route and starts a reroute that fails.
+        viewModel.onUserLocationFix(fixAt(eastOf(northOf(routeStart, 60.0), 16.0), heading = 0f, speedMph = 20f))
+        assertFalse(viewModel.navigationState.value!!.isOffRoute)
+        val leftAt = viewModel.navigationState.value!!.traveledMeters
+        viewModel.onUserLocationFix(fixAt(eastOf(northOf(routeStart, 260.0), 16.0), heading = 0f, speedMph = 20f))
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+        runCurrent()
+        assertEquals("the reroute request fires right away", 2, routing.calls.size)
+
+        // The detour keeps going while every reroute fails. The old route's progress stays frozen.
+        viewModel.onUserLocationFix(fixAt(eastOf(northOf(routeStart, 460.0), 16.0), heading = 0f, speedMph = 20f))
+        runCurrent()
+        val offRoute = viewModel.navigationState.value!!
+        assertTrue(offRoute.isOffRoute)
+        assertNull("no stale maneuver is shown while off-route", offRoute.step)
+        assertEquals("off-route detours must not advance the old route", leftAt, offRoute.traveledMeters, 0.0)
+        assertEquals(1200.0 - leftAt, offRoute.remainingDistanceMeters, 1.0)
+
+        // The driver steers back onto the old route 500 m behind where the detour got to.
+        routing.error = null
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 200.0), heading = 0f, speedMph = 20f))
+        assertTrue(
+            "one fix back on the line does not cancel the off-route state",
+            viewModel.navigationState.value!!.isOffRoute,
+        )
+        viewModel.onUserLocationFix(fixAt(northOf(routeStart, 220.0), heading = 0f, speedMph = 20f))
+        val resumed = viewModel.navigationState.value!!
+        assertFalse("guidance resumes on the current route", resumed.isOffRoute)
+        assertEquals("rejoin uses the real position on the line, not the end of the detour", 220.0, resumed.traveledMeters, 5.0)
+        assertEquals("Turn right onto 2nd Street", resumed.step!!.instruction)
+        assertEquals(480.0 - 220.0, resumed.distanceToStepMeters, 6.0)
+        assertEquals(1200.0 - 220.0, resumed.remainingDistanceMeters, 6.0)
+        assertEquals("dropping the pending reroute sends no new request", 2, routing.calls.size)
+    }
+
+    @Test
+    fun rerouteTimeout_staysLockedOutAndRetriesCleanlyAfterCooldown() = runTest(dispatcher) {
+        startNorthRoute()
+        val off = eastOf(routeStart, 16.0)
+        val gate = CompletableDeferred<Unit>()
+        routing.beforeReturn = { gate.await() }
+        routing.routes = listOf(rerouteRouteFrom(off))
+        viewModel.onUserLocationFix(fixAt(off, heading = 90f, speedMph = 22f))
+        runCurrent()
+        assertEquals("the reroute request fires right away", 2, routing.calls.size)
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+
+        // A request that never answers must not block guidance forever.
+        advanceTimeBy(REROUTE_TIMEOUT_MILLIS + 1)
+        runCurrent()
+        assertTrue("a slow reroute keeps the banner locked out", viewModel.navigationState.value!!.isOffRoute)
+        assertNull(viewModel.navigationState.value!!.step)
+
+        // The cooldown still runs after a timeout, so the next fix cannot loop requests.
+        routing.beforeReturn = null
+        val further = eastOf(routeStart, 24.0)
+        routing.routes = listOf(rerouteRouteFrom(further))
+        viewModel.onUserLocationFix(fixAt(further, heading = 90f, speedMph = 22f))
+        runCurrent()
+        assertEquals("the cooldown blocks a retry loop", 2, routing.calls.size)
+        assertTrue(viewModel.navigationState.value!!.isOffRoute)
+
+        // After the cooldown the next off-route fix retries with a fresh request and swaps the route.
+        advanceTimeBy(REROUTE_COOLDOWN_MILLIS)
+        runCurrent()
+        viewModel.onUserLocationFix(fixAt(further, heading = 90f, speedMph = 22f))
+        runCurrent()
+        assertEquals(3, routing.calls.size)
+        assertEquals(further, routing.calls[2].first)
+        val recovered = viewModel.navigationState.value!!
+        assertFalse(recovered.isOffRoute)
+        assertEquals("Turn left onto New Avenue", recovered.step!!.instruction)
     }
 }

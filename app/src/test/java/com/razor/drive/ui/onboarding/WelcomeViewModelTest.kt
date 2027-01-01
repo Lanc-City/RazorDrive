@@ -88,6 +88,8 @@ class WelcomeViewModelTest {
     private class FailingSettingsRepository : SettingsRepository {
         override val settings: Flow<AppSettings> = flowOf(AppSettings())
 
+        override val dismissedAlertIds: Flow<Set<String>> = flowOf(emptySet())
+
         override suspend fun setMapStyle(style: MapStyle) = throw IOException("disk full")
 
         override suspend fun setMapViewMode(mode: com.razor.drive.model.MapViewMode) = throw IOException("disk full")
@@ -114,6 +116,8 @@ class WelcomeViewModelTest {
 
         override suspend fun setAlertHazards(enabled: Boolean) = throw IOException("disk full")
 
+        override suspend fun setAlertStoppedCars(enabled: Boolean) = throw IOException("disk full")
+
         override suspend fun setAlertRoadworks(enabled: Boolean) = throw IOException("disk full")
 
         override suspend fun setAlertClosures(enabled: Boolean) = throw IOException("disk full")
@@ -127,5 +131,7 @@ class WelcomeViewModelTest {
         override suspend fun setAlertDistance(distance: AlertDistance) = throw IOException("disk full")
 
         override suspend fun setSpeedLimitWarning(enabled: Boolean) = throw IOException("disk full")
+
+        override suspend fun dismissAlert(alertId: String) = throw IOException("disk full")
     }
 }

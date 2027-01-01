@@ -77,6 +77,34 @@ class RoadAlertTest {
     }
 
     @Test
+    fun stoppedCarsSwitch_defaultsOnAndHidesOnlyStoppedCars() {
+        val stoppedCar = RoadAlert(
+            id = "car-1",
+            category = RoadAlertCategory.HAZARD,
+            location = here,
+            subtype = RoadAlertSubtype.CAR_STOPPED,
+        )
+        val genericHazard = RoadAlert(id = "hazard-1", category = RoadAlertCategory.HAZARD, location = here)
+
+        assertTrue("stopped cars are on by default", AppSettings().alertStoppedCars)
+        assertTrue(AppSettings().isAlertVisible(stoppedCar))
+        assertTrue(AppSettings().isAlertVisible(genericHazard))
+
+        val stoppedOff = AppSettings(alertStoppedCars = false)
+        assertFalse("the Stopped cars switch hides stopped-car reports", stoppedOff.isAlertVisible(stoppedCar))
+        assertTrue("general hazards stay under the Hazards switch", stoppedOff.isAlertVisible(genericHazard))
+
+        val hazardsOff = AppSettings(alertHazards = false)
+        assertFalse("the Hazards switch still hides stopped cars", hazardsOff.isAlertVisible(stoppedCar))
+        assertFalse(hazardsOff.isAlertVisible(genericHazard))
+
+        assertFalse(
+            "stopped cars stay hidden while live Waze reports are off",
+            AppSettings(alertsEnabled = false).isAlertVisible(stoppedCar),
+        )
+    }
+
+    @Test
     fun masterSwitch_offHidesEveryCategory() {
         val settings = AppSettings(alertsEnabled = false)
 
@@ -105,6 +133,30 @@ class RoadAlertTest {
         val restored = settings.copy(useWithoutGoogle = false)
         assertTrue(restored.liveWazeReportsActive)
         assertEquals(RoadAlertCategory.entries.toSet(), restored.visibleAlertCategories)
+    }
+
+    @Test
+    fun policeSwitch_hidesMobilePoliceCameraReports() {
+        val mobileCamera = RoadAlert(
+            id = "mobile-1",
+            category = RoadAlertCategory.SPEED_CAMERA,
+            location = here,
+            subtype = RoadAlertSubtype.POLICE_WITH_MOBILE_CAMERA,
+        )
+
+        assertTrue(AppSettings().isAlertVisible(mobileCamera))
+        assertFalse(
+            "the Police and speed traps switch must hide mobile police cameras",
+            AppSettings(alertPolice = false).isAlertVisible(mobileCamera),
+        )
+        assertTrue(
+            "other category switches must leave mobile police cameras on",
+            AppSettings(alertHazards = false).isAlertVisible(mobileCamera),
+        )
+        assertFalse(
+            "the master switch still hides mobile police cameras",
+            AppSettings(alertsEnabled = false).isAlertVisible(mobileCamera),
+        )
     }
 
     private fun assertOnlyHidden(settings: AppSettings, hidden: RoadAlertCategory) {

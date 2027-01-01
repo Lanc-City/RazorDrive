@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import java.util.Locale
 
 /**
@@ -123,6 +124,7 @@ class AndroidNavigationVoice(context: Context) : NavigationVoice {
         activeUtteranceId = null
         tts?.stop()
         abandonAudioFocus()
+        Log.i(TAG, "Navigation voice stopped")
     }
 
     /** Replaces the speech engine. Used at app start and when an earlier start failed. */
@@ -143,6 +145,7 @@ class AndroidNavigationVoice(context: Context) : NavigationVoice {
 
     private fun onEngineInit(status: Int) {
         initStatus = status
+        Log.i(TAG, "TTS engine init status=$status")
         configureEngine()
         if (!speechReady) return
         val waiting = pendingText
@@ -171,11 +174,13 @@ class AndroidNavigationVoice(context: Context) : NavigationVoice {
             return
         }
         val utteranceId = "razor-navigation-${++utteranceCount}"
+        Log.i(TAG, "Navigation voice speak: $text")
         requestAudioFocus()
         val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result == TextToSpeech.SUCCESS) {
             activeUtteranceId = utteranceId
         } else {
+            Log.w(TAG, "TTS speak failed result=$result; rebuilding engine")
             activeUtteranceId = null
             abandonAudioFocus()
             pendingText = text
@@ -208,5 +213,9 @@ class AndroidNavigationVoice(context: Context) : NavigationVoice {
         if (!hasAudioFocus) return
         hasAudioFocus = false
         audioManager.abandonAudioFocusRequest(focusRequest)
+    }
+
+    private companion object {
+        const val TAG = "RazorDriveVoice"
     }
 }

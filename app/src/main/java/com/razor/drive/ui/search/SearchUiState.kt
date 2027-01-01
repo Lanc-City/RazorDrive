@@ -131,6 +131,9 @@ data class PlaceDetailsUiState(
  * @property step Next maneuver to show in the instruction banner, or null when the route has no
  *   steps or while a reroute is in progress. During a reroute the previous route's step is locked
  *   out (null) and [distanceToStepMeters] is 0, so no stale maneuver is shown.
+ * @property nextStep Maneuver after [step] on the route, used for the banner's compact follow-up
+ *   preview when the road section between them is short. Null when [step] is the last step, has
+ *   no steps, or while a reroute is in progress.
  * @property distanceToStepMeters Distance from the current position to [step].
  * @property remainingDistanceMeters Distance left to the destination along the route.
  * @property remainingDurationSeconds Estimated time left to the destination.
@@ -143,14 +146,22 @@ data class PlaceDetailsUiState(
  * @property traveledMeters Distance covered along the active route in meters. The map feeds this
  *   same forward-only value to the puck and uses it to trim the active route line and its traffic
  *   colors, so the puck, the banner, and the line all use the same progress.
+ * @property stepIndex Index of the banner step in the active route's steps, or -1 when there are
+ *   no steps. The upcoming street callouts start from this index.
+ * @property currentRoadName Name of the road the driver is on along the active route, taken from
+ *   the step before the banner step. Empty when unknown or while rerouting; the phone map then
+ *   falls back to the reverse-geocoded road name for the current-street pill.
  */
 data class NavigationUiState(
     val destinationName: String,
     val step: RouteStep?,
+    val nextStep: RouteStep? = null,
     val distanceToStepMeters: Double,
     val remainingDistanceMeters: Double,
     val remainingDurationSeconds: Double,
     val etaEpochMillis: Long,
     val isOffRoute: Boolean = false,
     val traveledMeters: Double = 0.0,
+    val stepIndex: Int = -1,
+    val currentRoadName: String = "",
 )

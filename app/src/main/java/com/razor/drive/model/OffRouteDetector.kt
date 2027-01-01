@@ -13,6 +13,7 @@ data class OffRouteTuning(
      * Consecutive fixes beyond [offRouteDistanceFeet] needed to confirm the driver is off-route.
      * The default 2 ignores a single noisy fix just past the threshold while the heading still
      * follows the road; the fast turn-miss and heading-divergence checks still confirm at once.
+     * Only fixes at [minHeadingSpeedMph] or more count toward it.
      */
     val confirmFixes: Int = 2,
     /**
@@ -47,6 +48,15 @@ data class OffRouteTuning(
     val offRouteDistanceMeters: Double
         get() = offRouteDistanceFeet * FEET_TO_METERS
 
+    /**
+     * Distance from the route line, in meters, above which a fix with [accuracyMeters] radius is
+     * past the distance rule: [offRouteDistanceMeters], widened to the accuracy radius when the
+     * fix is less certain than that. A position inside its own error circle of the route line is
+     * not off the route, so a parked car or a weak GPS signal cannot trigger a reroute loop.
+     */
+    fun offRouteDistanceMetersFor(accuracyMeters: Float): Double =
+        maxOf(offRouteDistanceMeters, accuracyMeters.toDouble())
+
     init {
         require(offRouteDistanceFeet > 0.0) { "offRouteDistanceFeet must be positive" }
         require(confirmFixes >= 1) { "confirmFixes must be at least 1" }
@@ -71,9 +81,13 @@ data class OffRouteTuning(
  * Decides when the driver has left the active route during navigation.
  *
  * The 50 ft distance rule is the fallback and needs [OffRouteTuning.confirmFixes] consecutive good
- * fixes beyond it, so one noisy fix with an aligned heading does not freeze guidance. On top of it,
- * two fast checks confirm off-route on a single good fix even while the fix is still closer than
- * 50 ft to the old route line:
+ * fixes beyond it, so one noisy fix with an aligned heading does not freeze guidance. It counts
+ * only fixes at [OffRouteTuning.minHeadingSpeedMph] or more: a still car cannot drive off the
+ * route, so a parked car or a car waiting at a light keeps its route line and banner even when
+ * its fix drifts or sits beside the line. For a fix with a poor accuracy radius the rule widens to
+ * that radius ([OffRouteTuning.offRouteDistanceMetersFor]), so a fix that is only off the line by
+ * less than its own error is not counted. On top of it, two fast checks confirm off-route on a single good
+ * fix even while the fix is still closer than 50 ft to the old route line:
  * - Turn miss: the raw position has moved past the next turn point along the incoming road while
  *   the driver still heads along that incoming road, at least
  *   [OffRouteTuning.headingDivergenceDegrees] away from the road after the turn, at
@@ -158,7 +172,8 @@ class OffRouteDetector(private val tuning: OffRouteTuning = OffRouteTuning()) {
             distanceFromRouteMeters > previousDistance + tuning.minDistanceIncreaseMeters
         val leftRouteNearLine = distanceIncreasing && headingAwayFromRoute
 
-        if (distanceFromRouteMeters > tuning.offRouteDistanceMeters) {
+        val offRouteDistanceMeters = tuning.offRouteDistanceMetersFor(accuracyMeters)
+        if (moving && distanceFromRouteMeters > offRouteDistanceMeters) {
             consecutiveOver++
             if (consecutiveOver >= tuning.confirmFixes || headingAwayFromRoute || missedTurn) {
                 isOffRoute = true

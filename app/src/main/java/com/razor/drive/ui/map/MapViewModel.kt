@@ -7,7 +7,9 @@ import com.razor.drive.data.SettingsRepository
 import com.razor.drive.data.alerts.DeFlockCameraRepository
 import com.razor.drive.data.alerts.RoadAlertRepository
 import com.razor.drive.data.location.LocationFix
+import com.razor.drive.data.location.LocationSeedStore
 import com.razor.drive.data.location.LocationSource
+import com.razor.drive.data.places.RoadNameRepository
 import com.razor.drive.data.roads.SpeedLimitRepository
 import com.razor.drive.data.voice.AlertVoice
 import com.razor.drive.model.AlertDistance
@@ -19,10 +21,12 @@ import com.razor.drive.model.DriveState
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.RoadAlertSubtype
 import com.razor.drive.model.TrafficJam
 import com.razor.drive.model.UserLocation
 import com.razor.drive.model.distanceMiles
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -39,6 +43,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** UI state of the map screen. */
@@ -48,7 +53,10 @@ data class MapUiState(
     val driveState: DriveState = DriveState(),
     val recenterRequest: Int = 0,
     val mapCenter: GeoPoint? = null,
-    /** Latest real device location, or null while permission is missing or no fix has arrived yet. */
+    /**
+     * Latest device location, seeded from the saved last fix before the first fresh fix arrives,
+     * or null while permission is missing or no fix exists.
+     */
     val userLocation: UserLocation? = null,
     /** Live road reports that pass the alert switches, ready to draw as pins. */
     val alerts: List<RoadAlert> = emptyList(),
@@ -68,6 +76,8 @@ data class MapUiState(
     val selectedCamera: DeFlockCamera? = null,
     /** Posted speed limit in miles per hour for the current road, or null when unknown. */
     val speedLimitMph: Int? = null,
+    /** Reverse-geocoded name of the current road for free drive or off-route, or null when unknown. */
+    val currentRoadName: String? = null,
 )
 
 /**
@@ -86,15 +96,18 @@ data class MapUiState(
  *
  * DeFlock camera polling runs while location updates are active and the DeFlock switch is on. On
  * every location fix, [ProximityAlertTracker] checks the enabled DeFlock cameras and the enabled
- * Waze alerts against the driver, and [alertVoice] speaks a short warning once per camera or alert
- * within the selected alert distance. Traffic jam lines are never announced.
+ * Waze alerts against the driver, and [alertVoice] speaks a short warning once per camera or alert.
+ * Both kinds use the shared [AlertApproachPolicy]: no warning while stationary or during the brief
+ * start-up guard, a tight speed-scaled lead distance, a heading cone in free driving, and
+ * projection onto the route ahead while navigating on an active route. Traffic jam lines are never
+ * announced.
  *
  * The posted speed limit under the driver comes from [speedLimitRepository] while location updates
  * are active. Each fix wakes the lookup, and the repository reuses cached roads so the HUD updates
  * smoothly without a request on every fix.
  */
 class MapViewModel(
-    settingsRepository: SettingsRepository,
+    private val settingsRepository: SettingsRepository,
     styleAssetSource: MapStyleAssetSource,
     private val locationSource: LocationSource,
     private val alertRepository: RoadAlertRepository,
@@ -102,6 +115,9 @@ class MapViewModel(
     private val speedLimitRepository: SpeedLimitRepository,
     private val alertVoice: AlertVoice,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val roadNameRepository: RoadNameRepository = RoadNameRepository.None,
+    private val locationSeedStore: LocationSeedStore = LocationSeedStore.None,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
 
     private val recenterRequests = MutableStateFlow(0)
@@ -109,6 +125,7 @@ class MapViewModel(
     private val location = MutableStateFlow(LocationSnapshot())
     private val navigationActive = MutableStateFlow(false)
     private val alertFeed = MutableStateFlow(AlertFeed.EMPTY)
+    private val dismissedAlertIds = MutableStateFlow<Set<String>>(emptySet())
     private val selectedAlertTap = MutableStateFlow<AlertTap?>(null)
     private val passiveAlertId = MutableStateFlow<String?>(null)
     private val confirmedAlertCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
@@ -121,11 +138,24 @@ class MapViewModel(
     private val alertProximity = ProximityAlertTracker(nowMillis)
     private val speedLimitMph = MutableStateFlow<Int?>(null)
     private val speedLimitWake = Channel<Unit>(Channel.CONFLATED)
+    private val currentRoadName = MutableStateFlow<String?>(null)
+    private val roadNameWake = Channel<Unit>(Channel.CONFLATED)
+
+    // Active route supplied by the navigation layer. While the driver is on this route, alert
+    // approach checks project candidates onto its line ahead of routeTraveledMeters.
+    private var activeAlertRoute: DrivingRoute? = null
+    private var activeAlertRoutePath: AlertRoutePath? = null
+    private var activeRouteTraveledMeters: Double = 0.0
+    private var activeRouteOffRoute: Boolean = false
+
+    // Start of the startup guard: set by the first fix of each location or navigation session.
+    private var approachStartedAtMillis: Long? = null
 
     private var locationJob: Job? = null
     private var alertJob: Job? = null
     private var deFlockJob: Job? = null
     private var speedLimitJob: Job? = null
+    private var roadNameJob: Job? = null
     private var locationUpdatesActive: Boolean = false
 
     @Volatile
@@ -140,18 +170,23 @@ class MapViewModel(
     @Volatile
     private var alertDistance: AlertDistance = AlertDistance.NORMAL
 
+    @Volatile
+    private var alertStoppedCars: Boolean = true
+
     private val styleJson: Flow<String> = settingsRepository.settings
         .map { it.mapStyle }
         .distinctUntilChanged()
         .map(styleAssetSource::load)
-        .flowOn(Dispatchers.IO)
+        .flowOn(ioDispatcher)
 
     init {
+        seedInitialLocation()
         viewModelScope.launch {
             settingsRepository.settings
                 .map {
                     MapSafetyPrefs(
                         alertCategories = it.visibleAlertCategories,
+                        alertStoppedCars = it.alertStoppedCars,
                         deFlockEnabled = it.deFlockEnabled,
                         alertVoiceEnabled = it.alertVoiceEnabled,
                         alertDistance = it.alertDistance,
@@ -160,6 +195,17 @@ class MapViewModel(
                 .distinctUntilChanged()
                 .collect(::onSafetyPrefsChanged)
         }
+        viewModelScope.launch {
+            try {
+                settingsRepository.dismissedAlertIds.collect { ids ->
+                    dismissedAlertIds.update { current -> current + ids }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Keep session-only Not there hides when stored hides cannot load.
+            }
+        }
     }
 
     /** Device location with the active navigation flag layered on the drive state. */
@@ -167,14 +213,17 @@ class MapViewModel(
         snapshot.copy(driveState = snapshot.driveState.copy(isNavigating = navigating))
     }
 
-    /** Settings with the stored alert feed filtered by the alert switches. */
+    /** Settings with the stored alert feed filtered by the alert switches and Not there reports. */
     private val settingsAndAlerts: Flow<Pair<AppSettings, AlertFeed>> = combine(
         settingsRepository.settings,
         alertFeed,
-    ) { settings, feed ->
+        dismissedAlertIds,
+    ) { settings, feed, dismissed ->
         settings to AlertFeed(
             alerts = feed.alerts.filter { alert ->
-                alert.category != RoadAlertCategory.TRAFFIC_JAM && settings.isAlertCategoryVisible(alert.category)
+                alert.category != RoadAlertCategory.TRAFFIC_JAM &&
+                    alert.id !in dismissed &&
+                    settings.isAlertVisible(alert)
             },
             jams = if (settings.isAlertCategoryVisible(RoadAlertCategory.TRAFFIC_JAM)) feed.jams else emptyList(),
         )
@@ -220,14 +269,21 @@ class MapViewModel(
         mapCenter,
     ) { recenter, center -> recenter to center }
 
+    /** Posted speed limit and reverse-geocoded road name boxed together for the UI state combine. */
+    private val speedLimitAndRoadName: Flow<Pair<Int?, String?>> = combine(
+        speedLimitMph,
+        currentRoadName,
+    ) { limit, road -> limit to road }
+
     val uiState: StateFlow<MapUiState> = combine(
         mapSelectionState,
         styleJson,
         driveInput,
-        speedLimitMph,
+        speedLimitAndRoadName,
         recenterAndCenter,
-    ) { selection, json, snapshot, limit, recenterCenter ->
+    ) { selection, json, snapshot, speedAndRoad, recenterCenter ->
         val alertSelection = selection.alertSelection
+        val (limit, roadName) = speedAndRoad
         MapUiState(
             settings = alertSelection.settings,
             styleJson = json,
@@ -244,6 +300,7 @@ class MapViewModel(
             deFlockCameras = selection.cameraSelection.cameras,
             selectedCamera = selection.cameraSelection.selected,
             speedLimitMph = limit,
+            currentRoadName = roadName,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -252,11 +309,40 @@ class MapViewModel(
     )
 
     /**
+     * Opens the map at the most recent saved fix, or at the platform's last known location when no
+     * fix is saved, so the style and tiles load for the driver's area instead of the fallback
+     * city. The read runs off the main thread and never waits for a fresh GPS fix. The first real
+     * fix replaces the seed when it arrives.
+     */
+    private fun seedInitialLocation() {
+        viewModelScope.launch {
+            val seed = withContext(ioDispatcher) {
+                locationSeedStore.read() ?: locationSource.lastKnownSeed()
+            } ?: return@launch
+            if (location.value.driveState.fix != null) return@launch
+            location.value = LocationSnapshot(
+                userLocation = UserLocation(
+                    coordinate = seed.coordinate,
+                    accuracyMeters = seed.accuracyMeters,
+                    speedMph = 0f,
+                    headingDegrees = seed.headingDegrees,
+                ),
+                driveState = DriveState(
+                    fix = seed.coordinate,
+                    speedMph = 0f,
+                    headingDegrees = seed.headingDegrees ?: 0f,
+                ),
+            )
+        }
+    }
+
+    /**
      * Starts fetching device location and, when alerts or DeFlock cameras are on, their poll loops.
      * Call from the screen's start lifecycle event. Does nothing when updates are already running.
      */
     fun startLocationUpdates() {
         locationUpdatesActive = true
+        approachStartedAtMillis = null
         if (locationJob?.isActive != true) {
             locationJob = viewModelScope.launch {
                 locationSource.locationUpdates().collect(::onLocationFix)
@@ -265,6 +351,7 @@ class MapViewModel(
         ensureAlertJob(wake = false)
         ensureDeFlockJob(wake = false)
         ensureSpeedLimitJob()
+        ensureRoadNameJob()
     }
 
     /**
@@ -281,6 +368,8 @@ class MapViewModel(
         deFlockJob = null
         speedLimitJob?.cancel()
         speedLimitJob = null
+        roadNameJob?.cancel()
+        roadNameJob = null
     }
 
     /** Re-engages camera following. */
@@ -297,14 +386,44 @@ class MapViewModel(
         if (alertJob?.isActive == true) alertWake.trySend(Unit)
         if (deFlockJob?.isActive == true) cameraWake.trySend(Unit)
         if (speedLimitJob?.isActive == true) speedLimitWake.trySend(Unit)
+        if (roadNameJob?.isActive == true) roadNameWake.trySend(Unit)
     }
 
     /**
      * Marks whether turn-by-turn navigation is active. While active, the camera stays in the
      * tilted 3D heading-up driving view and follows the puck even when the user is not moving.
+     * Starting navigation re-arms the alert startup guard at the next fix, so alerts do not fire
+     * at the first instant of guidance. Ending navigation clears the active alert route.
      */
     fun setNavigating(active: Boolean) {
+        val wasActive = navigationActive.value
         navigationActive.value = active
+        if (active && !wasActive) {
+            approachStartedAtMillis = null
+        }
+        if (!active) {
+            activeAlertRoute = null
+            activeAlertRoutePath = null
+            activeRouteTraveledMeters = 0.0
+            activeRouteOffRoute = false
+        }
+    }
+
+    /**
+     * Supplies the active guidance route and forward progress for alert checks. Pass null when no
+     * route is active. While a route is active and the driver is on it, cameras and Waze alerts are
+     * projected onto the route line and only those on the route ahead can warn. While off-route,
+     * the old line is ignored and the free-driving heading check applies.
+     */
+    fun setActiveRoute(route: DrivingRoute?, traveledMeters: Double, offRoute: Boolean) {
+        if (route !== activeAlertRoute) {
+            activeAlertRoute = route
+            activeAlertRoutePath = route?.let { AlertRoutePath(it.geometry) }
+        }
+        activeRouteTraveledMeters = traveledMeters
+        activeRouteOffRoute = offRoute
+        evaluateCameraProximity()
+        evaluateAlertProximity()
     }
 
     /** Opens the full details card for the live report the user tapped, or updates it to another report. */
@@ -345,6 +464,37 @@ class MapViewModel(
         }
     }
 
+    /**
+     * Tells Waze that the report [alertId] is not there, as the Waze "Not there" button does.
+     * Only road closures have this action. The report is hidden at once on the map and in the
+     * cards, the hide is saved on the device, and the report stays hidden even when Waze cannot
+     * accept it, such as for a feed-only closure.
+     */
+    fun onAlertNotThere(alertId: String) {
+        if (alertId.isBlank() || alertId in dismissedAlertIds.value) return
+        val alert = alertFeed.value.alerts.firstOrNull { it.id == alertId }
+        if (alert != null && !alert.category.showsNotThereButton()) return
+        dismissedAlertIds.update { ids -> ids + alertId }
+        selectedAlertTap.update { tap -> tap?.takeIf { it.id != alertId } }
+        passiveAlertId.update { id -> id?.takeIf { it != alertId } }
+        viewModelScope.launch {
+            try {
+                settingsRepository.dismissAlert(alertId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // The report stays hidden for this session even when saving fails.
+            }
+            try {
+                alertRepository.notThere(alertId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // The report stays hidden even when the send fails.
+            }
+        }
+    }
+
     /** Closes the compact alert that popped while driving. */
     fun onPassiveAlertDismissed() {
         passiveAlertId.value = null
@@ -362,7 +512,14 @@ class MapViewModel(
         selectedCameraId.value = null
     }
 
+    /** Closes any open alert or camera details card after a tap on the map outside it. */
+    fun onMapTapped() {
+        onAlertDismissed()
+        onCameraDismissed()
+    }
+
     private fun onLocationFix(fix: LocationFix) {
+        if (approachStartedAtMillis == null) approachStartedAtMillis = nowMillis()
         val previous = location.value
         location.value = LocationSnapshot(
             userLocation = UserLocation(
@@ -378,22 +535,44 @@ class MapViewModel(
                 isNavigating = previous.driveState.isNavigating,
             ),
         )
+        saveLocationSeed(fix)
         evaluateCameraProximity()
         evaluateAlertProximity()
         if (speedLimitJob?.isActive == true) speedLimitWake.trySend(Unit)
+        if (roadNameJob?.isActive == true) roadNameWake.trySend(Unit)
+    }
+
+    /** Saves the last real fix so the next app start can open the map at the driver's area. */
+    private fun saveLocationSeed(fix: LocationFix) {
+        try {
+            locationSeedStore.write(fix)
+        } catch (_: Exception) {
+            // A failed save only means the next start has no saved location seed.
+        }
     }
 
     /** Applies stored switch changes to polling and closes cards that are no longer shown. */
     private fun onSafetyPrefsChanged(prefs: MapSafetyPrefs) {
         alertCategories = prefs.alertCategories
+        alertStoppedCars = prefs.alertStoppedCars
         deFlockEnabled = prefs.deFlockEnabled
         alertVoiceEnabled = prefs.alertVoiceEnabled
         alertDistance = prefs.alertDistance
-        // Close the card when its category is switched off, so the switch does not reopen it later.
-        selectedAlertTap.update { tap -> tap?.takeIf { it.category == null || it.category in prefs.alertCategories } }
+        // Close the card when its category or stopped-car subtype is switched off, so the switch
+        // does not reopen it later.
+        selectedAlertTap.update { tap ->
+            tap?.takeIf { item ->
+                val details = item.resolveIn(alertFeed.value)
+                if (details != null) {
+                    isAlertShown(details.category, details.subtype, prefs)
+                } else {
+                    item.category == null || item.category in prefs.alertCategories
+                }
+            }
+        }
         passiveAlertId.update { id ->
-            val category = id?.let { AlertTap(it, null).resolveIn(alertFeed.value)?.category }
-            id.takeIf { category != null && category in prefs.alertCategories }
+            val details = id?.let { AlertTap(it, null).resolveIn(alertFeed.value) }
+            id.takeIf { details != null && isAlertShown(details.category, details.subtype, prefs) }
         }
         if (prefs.alertCategories.isEmpty()) {
             // Master switch or every category is off: stop requests and drop all reports at once.
@@ -449,6 +628,34 @@ class MapViewModel(
                 speedLimitMph.value = speedLimitRepository.limitMphNear(center)
             }
             withTimeoutOrNull(SPEED_LIMIT_POLL_INTERVAL_MILLIS) { speedLimitWake.receive() }
+        }
+    }
+
+    private fun ensureRoadNameJob() {
+        if (!locationUpdatesActive) return
+        // No road lookup is configured: keep the loop off so it costs nothing.
+        if (roadNameRepository === RoadNameRepository.None) return
+        if (roadNameJob?.isActive != true) {
+            roadNameRepository.clear()
+            currentRoadName.value = null
+            roadNameJob = viewModelScope.launch { roadNamePollLoop() }
+        }
+    }
+
+    /**
+     * Timer loop for the current road name used by the phone current-street pill in free drive
+     * and off-route. Each pass asks [roadNameRepository] for the road at the device location (map
+     * center when no fix exists), then waits for the next fix, map pan, or
+     * [ROAD_NAME_POLL_INTERVAL_MILLIS]. The repository caches nearby results and keeps the last
+     * known name on transient failures so the pill does not flicker.
+     */
+    private suspend fun roadNamePollLoop() {
+        while (currentCoroutineContext().isActive) {
+            val center = location.value.userLocation?.coordinate ?: mapCenter.value
+            if (center != null) {
+                currentRoadName.value = roadNameRepository.roadNameNear(center)
+            }
+            withTimeoutOrNull(ROAD_NAME_POLL_INTERVAL_MILLIS) { roadNameWake.receive() }
         }
     }
 
@@ -537,14 +744,32 @@ class MapViewModel(
         }
     }
 
+    /**
+     * Shared driver state for both camera and Waze approach checks, or null before the first fix
+     * or during the brief start-up guard after a location or navigation session starts.
+     */
+    private fun alertApproachContext(): AlertApproachContext? {
+        val startedAt = approachStartedAtMillis ?: return null
+        if (nowMillis() - startedAt < AlertApproachPolicy.STARTUP_GUARD_MILLIS) return null
+        val user = location.value.userLocation ?: return null
+        return AlertApproachContext(
+            position = user.coordinate,
+            speedMph = user.speedMph,
+            headingDegrees = user.headingDegrees,
+            routePath = activeAlertRoutePath.takeIf { navigationActive.value },
+            traveledMeters = activeRouteTraveledMeters,
+            offRoute = activeRouteOffRoute,
+        )
+    }
+
     /** Announces the nearest approaching DeFlock camera once, when voice alerts are on. */
     private fun evaluateCameraProximity() {
         if (!deFlockEnabled || !alertVoiceEnabled) return
-        val position = location.value.userLocation?.coordinate ?: return
+        val approach = alertApproachContext() ?: return
         val camera = cameraProximity.nextAlert(
-            position = position,
+            approach = approach,
             candidates = deFlockCameras.value,
-            thresholdMeters = alertDistance.meters.toDouble(),
+            distancePreference = alertDistance,
             idOf = DeFlockCamera::id,
             locationOf = DeFlockCamera::location,
             nowMillis = nowMillis(),
@@ -559,16 +784,20 @@ class MapViewModel(
     private fun evaluateAlertProximity() {
         val categories = alertCategories
         if (categories.isEmpty()) return
-        val position = location.value.userLocation?.coordinate ?: return
+        val approach = alertApproachContext() ?: return
         val driving = isDriving()
         if (!alertVoiceEnabled && !driving) return
+        val stoppedCarsVisible = alertStoppedCars
+        val dismissed = dismissedAlertIds.value
         val alerts = alertFeed.value.alerts.filter {
-            it.category in categories && it.category != RoadAlertCategory.TRAFFIC_JAM
+            it.category in categories && it.category != RoadAlertCategory.TRAFFIC_JAM &&
+                it.id !in dismissed &&
+                (it.subtype != RoadAlertSubtype.CAR_STOPPED || stoppedCarsVisible)
         }
         val alert = alertProximity.nextAlert(
-            position = position,
+            approach = approach,
             candidates = alerts,
-            thresholdMeters = alertDistance.meters.toDouble(),
+            distancePreference = alertDistance,
             idOf = RoadAlert::id,
             locationOf = RoadAlert::location,
             nowMillis = nowMillis(),
@@ -581,11 +810,10 @@ class MapViewModel(
         }
     }
 
-    /** True while navigating or moving at the driving speed used for passive alert cards. */
+    /** True while the car is moving at least the shared alert speed threshold. */
     private fun isDriving(): Boolean {
-        if (navigationActive.value) return true
         val speedMph = location.value.userLocation?.speedMph ?: location.value.driveState.speedMph
-        return speedMph >= PASSIVE_ALERT_MIN_SPEED_MPH
+        return speedMph >= AlertApproachPolicy.MIN_SPEED_MPH
     }
 
     private data class LocationSnapshot(
@@ -612,8 +840,17 @@ class MapViewModel(
         val cameraSelection: CameraSelectionState,
     )
 
+    /** True when a report of [category] and [subtype] passes the stored alert switches. */
+    private fun isAlertShown(
+        category: RoadAlertCategory,
+        subtype: RoadAlertSubtype,
+        prefs: MapSafetyPrefs,
+    ): Boolean = category in prefs.alertCategories &&
+        (subtype != RoadAlertSubtype.CAR_STOPPED || prefs.alertStoppedCars)
+
     private data class MapSafetyPrefs(
         val alertCategories: Set<RoadAlertCategory>,
+        val alertStoppedCars: Boolean,
         val deFlockEnabled: Boolean,
         val alertVoiceEnabled: Boolean,
         val alertDistance: AlertDistance,
@@ -627,7 +864,7 @@ class MapViewModel(
         const val ALERT_REQUERY_DISTANCE_METERS = 2_500.0
         const val CAMERA_POLL_INTERVAL_MILLIS = 15_000L
         const val SPEED_LIMIT_POLL_INTERVAL_MILLIS = 15_000L
-        const val PASSIVE_ALERT_MIN_SPEED_MPH = 10f
+        const val ROAD_NAME_POLL_INTERVAL_MILLIS = 8_000L
     }
 }
 

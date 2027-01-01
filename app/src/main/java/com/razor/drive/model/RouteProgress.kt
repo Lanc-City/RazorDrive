@@ -26,6 +26,8 @@ import kotlin.math.sin
  *   clockwise from north, or null when no turn point is near the position.
  * @property maneuverExitHeadingDegrees Travel direction of the road after that turn point,
  *   clockwise from north, or null when no turn point is near the position.
+ * @property projectedRemainingDistanceMeters Distance left to the destination from the fix's
+ *   projection on the route, even when [traveledMeters] is frozen (advanceTraveled false).
  */
 data class RouteProgress(
     val stepIndex: Int,
@@ -38,6 +40,7 @@ data class RouteProgress(
     val maneuverOvershootMeters: Double = 0.0,
     val maneuverEntryHeadingDegrees: Double? = null,
     val maneuverExitHeadingDegrees: Double? = null,
+    val projectedRemainingDistanceMeters: Double = remainingDistanceMeters,
 )
 
 private const val METERS_PER_DEGREE_LATITUDE = 111_194.93
@@ -88,11 +91,21 @@ class RouteProgressTracker(
     /**
      * Applies one fix at [position], moving at [speedMph]. Returns the progress and the step to
      * show in the banner after this fix.
+     *
+     * With [advanceTraveled] false the fix is matched against the route window around the current
+     * [traveledMeters] and its distance, heading, and maneuver values are reported, but
+     * [traveledMeters] itself does not move. Off-route checks use this to keep progress frozen
+     * while the driver is away from the line, so a detour cannot push the old route ahead.
      */
-    fun update(position: GeoPoint, speedMph: Float = 0f): RouteProgress {
+    fun update(
+        position: GeoPoint,
+        speedMph: Float = 0f,
+        advanceTraveled: Boolean = true,
+    ): RouteProgress {
         if (geometry.size < 2) {
             return buildProgress(
                 traveled = traveledMeters,
+                projectedTraveled = traveledMeters,
                 distanceFromRoute = 0.0,
                 routeHeading = null,
                 position = position,
@@ -113,12 +126,21 @@ class RouteProgressTracker(
                 match = ahead
             }
         }
-        val projected = match ?: return buildProgress(traveledMeters, 0.0, null, position, speedMph)
-        if (projected.alongMeters > traveledMeters) {
+        val projected = match ?: return buildProgress(
+            traveled = traveledMeters,
+            projectedTraveled = traveledMeters,
+            distanceFromRoute = 0.0,
+            routeHeading = null,
+            position = position,
+            speedMph = speedMph,
+        )
+        val projectedTraveled = max(traveledMeters, projected.alongMeters)
+        if (advanceTraveled && projected.alongMeters > traveledMeters) {
             traveledMeters = projected.alongMeters.coerceAtMost(longestPossible)
         }
         return buildProgress(
             traveled = traveledMeters,
+            projectedTraveled = projectedTraveled,
             distanceFromRoute = projected.distanceMeters,
             routeHeading = projected.bearingDegrees,
             position = position,
@@ -214,12 +236,14 @@ class RouteProgressTracker(
 
     private fun buildProgress(
         traveled: Double,
+        projectedTraveled: Double,
         distanceFromRoute: Double,
         routeHeading: Double?,
         position: GeoPoint,
         speedMph: Float,
     ): RouteProgress {
         val remainingDistance = (route.distanceMeters - traveled).coerceAtLeast(0.0)
+        val projectedRemainingDistance = (route.distanceMeters - projectedTraveled).coerceAtLeast(0.0)
         val remainingDuration = if (route.distanceMeters > 0.0) {
             route.durationSeconds * (remainingDistance / route.distanceMeters)
         } else {
@@ -235,6 +259,7 @@ class RouteProgressTracker(
                 traveledMeters = traveled,
                 distanceFromRouteMeters = distanceFromRoute,
                 routeHeadingDegrees = routeHeading,
+                projectedRemainingDistanceMeters = projectedRemainingDistance,
             )
         }
         val margin = stepAdvanceMarginMeters(speedMph)
@@ -260,6 +285,7 @@ class RouteProgressTracker(
             maneuverOvershootMeters = maneuver?.overshootMeters ?: 0.0,
             maneuverEntryHeadingDegrees = maneuver?.entryHeadingDegrees,
             maneuverExitHeadingDegrees = maneuver?.exitHeadingDegrees,
+            projectedRemainingDistanceMeters = projectedRemainingDistance,
         )
     }
 

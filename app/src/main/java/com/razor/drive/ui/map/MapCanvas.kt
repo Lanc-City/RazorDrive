@@ -54,6 +54,7 @@ private const val PLACE_PIN_ZOOM = 15.5
  *   moves the camera once to fit all routes.
  * @param placePin Destination pin for the selected place while its details sheet is open, or null
  *   for none. When no route preview is shown, a new pin moves the camera once to center it.
+ * @param savedPins Saved Home and Work pins drawn at their saved coordinates; empty for none.
  * @param offRoute True while active navigation is off the route. The puck then follows the real
  *   location fixes instead of snapping back to the old route line.
  * @param routeTraveledMeters Forward-only progress along the active route from the navigation
@@ -64,7 +65,14 @@ private const val PLACE_PIN_ZOOM = 15.5
  * @param spotlightLocation Map position of the tapped alert to spotlight, or null for none.
  * @param onSpotlightPositionChanged Called with the spotlight's screen position in pixels, or
  *   null when it is hidden or scrolled off screen.
+ * @param upcomingCallouts Compact street callout bubbles for the next cross-streets or maneuvers
+ *   ahead; empty for none.
+ * @param onPuckScreenPositionChanged Called with the puck's live screen position in pixels, or
+ *   null when there is no puck or it is off screen.
+ * @param onCameraZoomChanged Called with the live camera zoom when the map starts and whenever
+ *   the zoom changes during a camera move, glide, or gesture.
  * @param onAlertTapped Called with the live road report the user taps on the map.
+ * @param onMapTapped Called when the user taps the map away from any pin, line, or route.
  * @param onCameraTapped Called with the DeFlock camera id the user taps on the map.
  * @param onRouteTapped Called with the route id when the user taps a route line or route bubble
  *   in the preview.
@@ -82,13 +90,18 @@ fun MapCanvas(
     recenterRequest: Int,
     routeOverlay: RouteOverlayState?,
     placePin: PlacePinState? = null,
+    savedPins: List<SavedPlacePin> = emptyList(),
     offRoute: Boolean = false,
     routeTraveledMeters: Double? = null,
     locationPuck: LocationPuckState?,
     alertOverlay: AlertOverlayState?,
     spotlightLocation: GeoPoint? = null,
     onSpotlightPositionChanged: (Offset?) -> Unit = {},
+    upcomingCallouts: List<UpcomingStreetCallout> = emptyList(),
+    onPuckScreenPositionChanged: (Offset?) -> Unit = {},
+    onCameraZoomChanged: (Float) -> Unit = {},
     onAlertTapped: (AlertTap) -> Unit,
+    onMapTapped: () -> Unit = {},
     onCameraTapped: (String) -> Unit,
     onRouteTapped: (String) -> Unit,
     onMapCenterChanged: (GeoPoint) -> Unit,
@@ -103,11 +116,15 @@ fun MapCanvas(
     var mapController by remember { mutableStateOf<MapController?>(null) }
     var cameraAnimator by remember { mutableStateOf<MapCameraAnimator?>(null) }
     val latestBuildings3D by rememberUpdatedState(buildings3D)
+    val latestStyleJson = rememberUpdatedState(styleJson)
     val latestRouteOverlay = rememberUpdatedState(routeOverlay)
     val latestOnMapCenterChanged = rememberUpdatedState(onMapCenterChanged)
     val latestOnFollowChanged = rememberUpdatedState(onFollowChanged)
     val latestOnAlertTapped = rememberUpdatedState(onAlertTapped)
+    val latestOnMapTapped = rememberUpdatedState(onMapTapped)
     val latestOnSpotlightPositionChanged = rememberUpdatedState(onSpotlightPositionChanged)
+    val latestOnPuckScreenPositionChanged = rememberUpdatedState(onPuckScreenPositionChanged)
+    val latestOnCameraZoomChanged = rememberUpdatedState(onCameraZoomChanged)
     val latestOnCameraTapped = rememberUpdatedState(onCameraTapped)
     val latestOnRouteTapped = rememberUpdatedState(onRouteTapped)
 
@@ -133,10 +150,18 @@ fun MapCanvas(
             onReady = { controller, animator ->
                 mapController = controller
                 cameraAnimator = animator
+                // Apply the bundled style at once, without waiting for the next composition, so
+                // tile requests start as soon as the map is ready.
+                latestStyleJson.value?.let { json ->
+                    controller.applyStyle(styleJson = json, showBuildings3D = latestBuildings3D)
+                }
             },
             onCameraCenterChanged = { center -> latestOnMapCenterChanged.value(center) },
             onSpotlightPositionChanged = { position -> latestOnSpotlightPositionChanged.value(position) },
+            onPuckScreenPositionChanged = { position -> latestOnPuckScreenPositionChanged.value(position) },
+            onCameraZoomChanged = { zoom -> latestOnCameraZoomChanged.value(zoom) },
             onAlertTapped = { tap -> latestOnAlertTapped.value(tap) },
+            onMapTapped = { latestOnMapTapped.value() },
             onCameraTapped = { cameraId -> latestOnCameraTapped.value(cameraId) },
             onRouteTapped = { routeId -> latestOnRouteTapped.value(routeId) },
             onFollowChanged = { following -> latestOnFollowChanged.value(following) },
@@ -170,6 +195,10 @@ fun MapCanvas(
         mapController?.setPlacePin(placePin)
     }
 
+    LaunchedEffect(mapController, savedPins) {
+        mapController?.setSavedPins(savedPins)
+    }
+
     LaunchedEffect(mapController, locationPuck) {
         if (mapController == null) return@LaunchedEffect
         host.onLocationPuck(locationPuck)
@@ -184,12 +213,17 @@ fun MapCanvas(
         host.setSpotlight(spotlightLocation)
     }
 
+    LaunchedEffect(mapController, upcomingCallouts) {
+        mapController?.setUpcomingStreetCallouts(upcomingCallouts)
+    }
+
     // The puck and camera follow the glided position and heading, so both are fed to the host
     // together. While navigation is active the selected route line guides the puck; while off the
     // route the puck follows the real fixes instead of the old line. The route progress comes from
-    // the navigation tracker, so the puck target and the turn banner use the same value.
-    LaunchedEffect(mapController, cameraAnimator, driveState, routeOverlay, offRoute, routeTraveledMeters) {
-        if (mapController == null || cameraAnimator == null) return@LaunchedEffect
+    // the navigation tracker, so the puck target and the turn banner use the same value. The host
+    // also stores these inputs before the map is ready, so a saved location seed sets the first
+    // camera pose and the style and tiles load at the driver's area instead of the fallback city.
+    LaunchedEffect(driveState, routeOverlay, offRoute, routeTraveledMeters) {
         val route = if (driveState.isNavigating) routeOverlay?.preview?.selectedRoute else null
         host.onDriveInputs(
             driveState = driveState,
@@ -260,13 +294,24 @@ private class MapHost(context: Context) {
     private var cameraAnimator: MapCameraAnimator? = null
     private var rawPuck: LocationPuckState? = null
     private var rawDriveState: DriveState = DriveState()
+    private var rawRoute: DrivingRoute? = null
+    private var rawOffRoute: Boolean = false
+    private var rawRouteTraveledMeters: Double? = null
     private var gliding = false
     private var onFollowChanged: ((Boolean) -> Unit)? = null
     private var reportedFollowing: Boolean? = null
     private var spotlightLocation: GeoPoint? = null
     private var onSpotlightPositionChanged: ((Offset?) -> Unit)? = null
+    private var onPuckScreenPositionChanged: ((Offset?) -> Unit)? = null
+    private var onCameraZoomChanged: ((Float) -> Unit)? = null
+    private var mapLibreMap: MapLibreMap? = null
+    private var reportedZoom: Float? = null
 
-    private val cameraMoveListener = MapLibreMap.OnCameraMoveListener { publishSpotlight() }
+    private val cameraMoveListener = MapLibreMap.OnCameraMoveListener {
+        publishSpotlight()
+        publishPuckPosition()
+        publishCameraZoom()
+    }
 
     private val moveStartedListener = MapLibreMap.OnCameraMoveStartedListener { reason ->
         // MapLibre reports pan, pinch, rotate, tilt, and double tap gestures with this reason.
@@ -311,6 +356,7 @@ private class MapHost(context: Context) {
             stopGlideLoop()
             glide.reset()
             controller.setLocationPuck(null)
+            publishPuckPosition()
             return
         }
         // A null previous puck is handled through the !hasFix check below.
@@ -333,13 +379,23 @@ private class MapHost(context: Context) {
         routeTraveledMeters: Double? = null,
     ) {
         rawDriveState = driveState
+        rawRoute = route
+        rawOffRoute = offRoute
+        rawRouteTraveledMeters = routeTraveledMeters
         if (mapController == null || cameraAnimator == null) return
-        if (offRoute) {
+        applyDriveInputs()
+    }
+
+    /** Applies the stored drive inputs once the map is ready, or on every later change. */
+    private fun applyDriveInputs() {
+        if (mapController == null || cameraAnimator == null) return
+        if (rawOffRoute) {
             glide.leaveRoute()
         } else {
-            glide.setRoute(route)
-            if (route != null && routeTraveledMeters != null) {
-                glide.setRouteTraveled(routeTraveledMeters)
+            glide.setRoute(rawRoute)
+            val traveled = rawRouteTraveledMeters
+            if (rawRoute != null && traveled != null) {
+                glide.setRouteTraveled(traveled)
             }
         }
         applyGlide(forcePuckRefresh = false)
@@ -360,11 +416,13 @@ private class MapHost(context: Context) {
                 speedMph = frame.speedMph,
                 headingDegrees = frame.headingDegrees,
             )
-            // During guidance the heading arrow follows the route direction and stays visible even
-            // when the glide speed drops at a stop or between fixes.
+            // During guidance the puck switches to the larger active-route icon with a crisp
+            // directional arrow that follows the route direction even when the glide speed drops
+            // at a stop or between fixes. Free driving keeps the small dot and heading beam.
             val glidedPuck = puck.copy(
                 location = glidedLocation,
                 forceHeading = rawDriveState.isNavigating,
+                isActiveRoute = rawDriveState.isNavigating,
             )
             if (forcePuckRefresh) {
                 controller.setLocationPuck(glidedPuck)
@@ -379,6 +437,8 @@ private class MapHost(context: Context) {
         cameraController.onDriveState(cameraDriveState(rawDriveState, frame))
         animator.onDriveStateChanged()
         syncFollow()
+        publishPuckPosition()
+        publishCameraZoom()
     }
 
     /** The map view changed size; recalculate the driving viewport padding smoothly. */
@@ -398,6 +458,14 @@ private class MapHost(context: Context) {
         if (cameraController.autoZoom == enabled) return
         cameraController.setAutoZoom(enabled)
         cameraAnimator?.onCameraSettingsChanged()
+    }
+
+    /** Zooms smoothly to a tapped cluster and pauses following until the driver recenters. */
+    private fun onClusterTap(target: GeoPoint, zoom: Double) {
+        val current = mapLibreMap?.cameraPosition?.toCameraPose() ?: return
+        cameraController.browseTo(current.copy(target = target, zoom = zoom))
+        cameraAnimator?.onCameraSettingsChanged()
+        syncFollow()
     }
 
     /** Centers the map spotlight on [location], or clears it when null. */
@@ -424,6 +492,36 @@ private class MapHost(context: Context) {
             screen.x in 0f..mapView.width.toFloat() &&
             screen.y in 0f..mapView.height.toFloat()
         callback(if (inside) Offset(screen!!.x, screen!!.y) else null)
+    }
+
+    /**
+     * Projects the live puck position (the glided frame while moving) to screen pixels so the
+     * current-street pill follows the puck on every location update and camera change. Reports
+     * null when there is no puck or it leaves the view.
+     */
+    private fun publishPuckPosition() {
+        val callback = onPuckScreenPositionChanged ?: return
+        val controller = mapController
+        val coordinate = glide.current?.coordinate ?: rawPuck?.location?.coordinate
+        if (controller == null || coordinate == null) {
+            callback(null)
+            return
+        }
+        val screen = controller.projectToScreen(coordinate)
+        val inside = screen != null &&
+            screen.x.isFinite() && screen.y.isFinite() &&
+            screen.x in 0f..mapView.width.toFloat() &&
+            screen.y in 0f..mapView.height.toFloat()
+        callback(if (inside) Offset(screen!!.x, screen!!.y) else null)
+    }
+
+    /** Reports the live MapLibre camera zoom when it changes, so overlays can gate on zoom level. */
+    private fun publishCameraZoom() {
+        val callback = onCameraZoomChanged ?: return
+        val zoom = mapLibreMap?.cameraPosition?.zoom?.toFloat() ?: return
+        if (!zoom.isFinite() || zoom == reportedZoom) return
+        reportedZoom = zoom
+        callback(zoom)
     }
 
     /** Re-engages following and eases the camera back to the puck at the current tilt and heading. */
@@ -490,7 +588,11 @@ private class MapHost(context: Context) {
      * @param onReady Runs once when the map is ready.
      * @param onCameraCenterChanged Runs with the map center when the map is ready and after every camera idle.
      * @param onSpotlightPositionChanged Runs with the spotlight's screen position when the map moves.
+     * @param onPuckScreenPositionChanged Runs with the puck's screen position when the map or puck moves.
+     * @param onCameraZoomChanged Runs with the camera zoom when the map starts or the zoom changes.
      * @param onAlertTapped Runs on the main thread when the user taps an alert pin or a jam line.
+     * @param onMapTapped Runs on the main thread when the user taps the map away from any pin,
+     *   line, or route.
      * @param onCameraTapped Runs on the main thread when the user taps a DeFlock camera pin.
      * @param onRouteTapped Runs on the main thread when the user taps a route line or route bubble.
      * @param onFollowChanged Runs with true when the camera follows the puck again and with false
@@ -500,7 +602,10 @@ private class MapHost(context: Context) {
         onReady: (MapController, MapCameraAnimator) -> Unit,
         onCameraCenterChanged: (GeoPoint) -> Unit,
         onSpotlightPositionChanged: (Offset?) -> Unit,
+        onPuckScreenPositionChanged: (Offset?) -> Unit,
+        onCameraZoomChanged: (Float) -> Unit,
         onAlertTapped: (AlertTap) -> Unit,
+        onMapTapped: () -> Unit,
         onCameraTapped: (String) -> Unit,
         onRouteTapped: (String) -> Unit,
         onFollowChanged: (Boolean) -> Unit,
@@ -509,10 +614,15 @@ private class MapHost(context: Context) {
             if (released) return@getMapAsync
             this.onFollowChanged = onFollowChanged
             this.onSpotlightPositionChanged = onSpotlightPositionChanged
+            this.onPuckScreenPositionChanged = onPuckScreenPositionChanged
+            this.onCameraZoomChanged = onCameraZoomChanged
+            mapLibreMap = map
             val controller = MapController(map, mapView.context)
             controller.configureUi()
             controller.onAlertTapped = onAlertTapped
+            controller.onMapTapped = onMapTapped
             controller.onCameraTapped = onCameraTapped
+            controller.onClusterTapped = ::onClusterTap
             controller.onRouteTapped = onRouteTapped
             map.addOnCameraMoveStartedListener(moveStartedListener)
             map.addOnCameraMoveListener(cameraMoveListener)
@@ -522,6 +632,8 @@ private class MapHost(context: Context) {
                 MapLibreMap.OnCameraIdleListener {
                     cameraAnimator?.onCameraIdle()
                     publishSpotlight()
+                    publishPuckPosition()
+                    publishCameraZoom()
                     // While the glide follows the driver it moves the camera every frame, so idle
                     // events are not a settled view. The center is reported again at the next stop
                     // or whenever the driver browses the map by hand.
@@ -531,8 +643,10 @@ private class MapHost(context: Context) {
             )
 
             val animator = MapCameraAnimator(map, cameraController)
-            // Place the camera at the initial browsing pose before the first frame, so the map opens
-            // on the right view instead of flying in from the world view.
+            // Seed the camera with the latest fix, including a saved start-up location, before
+            // the first frame. The style and tiles then load for the driver's area instead of
+            // the fallback city while the map waits for a fresh GPS fix.
+            cameraController.onDriveState(rawDriveState)
             val initialPose = cameraController.desiredPose
             map.moveCamera(CameraUpdateFactory.newCameraPosition(initialPose.toMapLibre()))
             animator.resetTo(initialPose)
@@ -540,8 +654,10 @@ private class MapHost(context: Context) {
             mapController = controller
             cameraAnimator = animator
             onCameraCenterChanged(initialPose.target)
+            publishCameraZoom()
             syncFollow()
             onReady(controller, animator)
+            applyDriveInputs()
         }
     }
 
@@ -558,6 +674,10 @@ private class MapHost(context: Context) {
         if (released) return
         released = true
         onSpotlightPositionChanged = null
+        onPuckScreenPositionChanged = null
+        onCameraZoomChanged = null
+        mapLibreMap = null
+        reportedZoom = null
         spotlightLocation = null
         stopGlideLoop()
         cameraAnimator?.release()

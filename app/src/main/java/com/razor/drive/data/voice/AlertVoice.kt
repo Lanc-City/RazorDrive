@@ -5,6 +5,7 @@ import android.media.RingtoneManager
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import androidx.annotation.StringRes
 import com.razor.drive.R
 import com.razor.drive.model.DeFlockCamera
@@ -55,10 +56,12 @@ class AndroidAlertVoice(context: Context) : AlertVoice {
     }
 
     override fun announceCameraAhead(camera: DeFlockCamera) {
+        Log.i(TAG, "Alert voice camera id=${camera.id}")
         speak(appContext.getString(R.string.camera_ahead_speech))
     }
 
     override fun announceRoadAlert(category: RoadAlertCategory) {
+        Log.i(TAG, "Alert voice road category=${category.name}")
         speak(appContext.getString(alertSpeechRes(category)))
     }
 
@@ -93,10 +96,12 @@ class AndroidAlertVoice(context: Context) : AlertVoice {
         runCatching {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             RingtoneManager.getRingtone(appContext, uri)?.play()
+            Log.i(TAG, "Alert voice fallback chime")
         }
     }
 
     private companion object {
         const val UTTERANCE_ID = "proximity-alert"
+        const val TAG = "RazorDriveVoice"
     }
 }

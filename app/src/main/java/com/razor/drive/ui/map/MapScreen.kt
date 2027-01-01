@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.text.format.DateFormat
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -63,8 +64,11 @@ import com.razor.drive.model.ManeuverIcon
 import com.razor.drive.model.PlaceResult
 import com.razor.drive.model.PlaceShortcut
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.ui.navigation.CurrentStreetPill
+import com.razor.drive.ui.navigation.FinalApproachPolicy
 import com.razor.drive.ui.navigation.NavigationInstructionBanner
 import com.razor.drive.ui.navigation.NavigationTripBar
+import com.razor.drive.ui.navigation.followUpPreview
 import com.razor.drive.ui.search.PLACE_DETAILS_COLLAPSED_HEIGHT
 import com.razor.drive.ui.search.PlaceDetailsSheet
 import com.razor.drive.ui.search.ROUTE_PREVIEW_SHEET_COMPACT_HEIGHT
@@ -74,19 +78,27 @@ import com.razor.drive.ui.search.RouteUiState
 import com.razor.drive.ui.search.SearchViewModel
 import com.razor.drive.ui.search.SheetContainerColor
 import com.razor.drive.ui.search.SheetContentColor
+import com.razor.drive.ui.search.ShortcutSetupCard
+import com.razor.drive.ui.search.ShortcutSetupSelection
+import com.razor.drive.ui.search.ShortcutSetupState
+import com.razor.drive.ui.search.WHERE_TO_COLLAPSED_CONTENT_HEIGHT
 import com.razor.drive.ui.search.WhereToSheet
+import com.razor.drive.ui.search.closeAddressSearch
+import com.razor.drive.ui.search.currentLocationPlace
 import com.razor.drive.ui.search.formatDuration
 import com.razor.drive.ui.search.formatMetersAsMiles
+import com.razor.drive.ui.search.openAddressSearch
 import com.razor.drive.ui.search.placeGeoUri
 import com.razor.drive.ui.search.placeShareText
 import com.razor.drive.ui.search.placeWebMapUrl
+import com.razor.drive.ui.search.selectCurrentLocation
+import com.razor.drive.ui.search.selectSearchResult
+import com.razor.drive.ui.search.shortcutSetupFor
 import java.util.Date
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
-// Height of the resting sheet content above the navigation bar in the peek state: drag handle,
-// search bar, status line, the Home / Work pills, and a small bottom margin.
-private val SHEET_PEEK_CONTENT_HEIGHT = 162.dp
+private const val LOG_TAG = "RazorDrive"
 
 /**
  * Map screen: a full-screen MapLibre map with the Waze-style speed HUD, a "Where to?" search sheet
@@ -157,6 +169,7 @@ fun MapScreen(
     val scope = rememberCoroutineScope()
 
     val navigation = navigationState
+    val routePreview = (routeState as? RouteUiState.Ready)?.preview
     val isNavigating = navigation != null
     // True while the route preview (routes loading, ready, or failed) takes the place of the
     // "Where to?" sheet. It ends when the preview is closed or guidance starts.
@@ -183,9 +196,53 @@ fun MapScreen(
         onStopOrDispose { viewModel.stopLocationUpdates() }
     }
 
-    // Keep the camera in the driving view for the whole time navigation is active.
-    LaunchedEffect(isNavigating) {
+    // Keep the camera in the driving view for the whole time navigation is active, and give the
+    // alert tracker the route ahead so cameras and Waze alerts are matched to the active corridor.
+    LaunchedEffect(
+        isNavigating,
+        routePreview?.selectedRoute,
+        navigation?.traveledMeters,
+        navigation?.isOffRoute,
+    ) {
         viewModel.setNavigating(isNavigating)
+        viewModel.setActiveRoute(
+            route = if (isNavigating) routePreview?.selectedRoute else null,
+            traveledMeters = navigation?.traveledMeters ?: 0.0,
+            offRoute = navigation?.isOffRoute == true,
+        )
+    }
+
+    // Log guidance state changes so Logcat shows off-route, reroute recovery, and progress.
+    LaunchedEffect(navigation) {
+        if (navigation == null) {
+            Log.i(LOG_TAG, "Navigation inactive")
+        } else {
+            Log.i(
+                LOG_TAG,
+                "Navigation state offRoute=${navigation.isOffRoute} " +
+                    "step=${navigation.step?.instruction ?: "none"} " +
+                    "toStepM=${navigation.distanceToStepMeters.toInt()} " +
+                    "remainingM=${navigation.remainingDistanceMeters.toInt()} " +
+                    "traveledM=${navigation.traveledMeters.toInt()}",
+            )
+        }
+    }
+    LaunchedEffect(uiState.passiveAlert?.id) {
+        uiState.passiveAlert?.let { alert ->
+            Log.i(LOG_TAG, "Passive alert shown category=${alert.category} id=${alert.id}")
+        }
+    }
+    LaunchedEffect(uiState.selectedAlert?.id) {
+        uiState.selectedAlert?.let { alert ->
+            Log.i(LOG_TAG, "Selected alert shown category=${alert.category} id=${alert.id}")
+        }
+    }
+    LaunchedEffect(uiState.alerts.size, uiState.trafficJams.size, uiState.deFlockCameras.size) {
+        Log.i(
+            LOG_TAG,
+            "Alerts loaded reports=${uiState.alerts.size} jams=${uiState.trafficJams.size} " +
+                "cameras=${uiState.deFlockCameras.size}",
+        )
     }
 
     // Route and puck colors follow the active Appearance theme (light/dark, dynamic color).
@@ -212,7 +269,6 @@ fun MapScreen(
         headingColor = colorScheme.primary.toArgb(),
         accuracyColor = colorScheme.primary.toArgb(),
     )
-    val routePreview = (routeState as? RouteUiState.Ready)?.preview
     // During navigation only the selected route stays on the map, so alternatives do not distract.
     val visiblePreview = if (isNavigating) {
         routePreview?.let { preview -> preview.copy(routes = listOf(preview.selectedRoute)) }
@@ -232,15 +288,46 @@ fun MapScreen(
             palette = routePalette,
             showOrigin = !isNavigating,
             showBadges = !isNavigating,
+            isNavigating = isNavigating,
             trimFromMeters = if (isNavigating) navigation?.traveledMeters else null,
             showSelectedRoute = navigation?.isOffRoute != true,
+            // The intentional open destination ring appears only on the final approach, while
+            // still on the route; route preview keeps its normal destination marker.
+            showDestinationMarker = FinalApproachPolicy.shouldShowDestinationMarker(
+                isNavigating = isNavigating,
+                offRoute = navigation?.isOffRoute == true,
+                remainingDistanceMeters = navigation?.remainingDistanceMeters,
+            ),
         )
+    }
+    // Compact callout bubbles for the next 2-3 cross-streets or maneuvers ahead of the puck.
+    val upcomingCallouts = if (navigation != null && !navigation.isOffRoute) {
+        upcomingStreetCallouts(
+            steps = routePreview?.selectedRoute?.steps.orEmpty(),
+            stepIndex = navigation.stepIndex,
+        )
+    } else {
+        emptyList()
+    }
+    // On-route uses the active step's road name; off-route and free drive use the current road
+    // resolved by the reverse geocoder. Street-name abbreviations are applied by the pill.
+    val currentStreetName = if (
+        navigation != null &&
+        !navigation.isOffRoute &&
+        navigation.currentRoadName.isNotBlank()
+    ) {
+        navigation.currentRoadName
+    } else {
+        uiState.currentRoadName
     }
     val placePin = if (placeDetailsActive) {
         placeDetailsState?.place?.let { place -> PlacePinState(place = place, palette = routePalette) }
     } else {
         null
     }
+    // Saved Home and Work pins follow the saved places flow: changing a shortcut moves its pin
+    // and clearing it removes the pin on the next recomposition.
+    val savedPins = savedPlacePins(savedPlaces)
     val locationPuck = uiState.userLocation?.let { location ->
         LocationPuckState(location = location, palette = puckPalette)
     }
@@ -276,7 +363,8 @@ fun MapScreen(
         skipHiddenState = true,
     )
     val scaffoldState = rememberBottomSheetScaffoldState(bottomSheetState = sheetState)
-    var shortcutTarget by remember { mutableStateOf<PlaceShortcut?>(null) }
+    var shortcutSetup by remember { mutableStateOf<ShortcutSetupState?>(null) }
+    val shortcutSearchTarget = shortcutSetup?.takeIf { it.addressSearchOpen }?.shortcut
     var focusSignal by remember { mutableStateOf(0) }
     var sheetExpanded by remember { mutableStateOf(false) }
     // True while the speed HUD and alert cards are not hidden by an active search, open sheet, or
@@ -289,12 +377,18 @@ fun MapScreen(
     val passiveAlert = uiState.passiveAlert
     // Screen position of the tapped alert pin, updated by the map as the camera moves.
     var spotlightPosition by remember { mutableStateOf<Offset?>(null) }
+    // Live screen position of the puck, updated by the map on every glided frame and camera move.
+    var puckScreenPosition by remember { mutableStateOf<Offset?>(null) }
+    // Live camera zoom, used to show the current-street pill only at street-level zoom.
+    var cameraZoom by remember { mutableStateOf<Float?>(null) }
     // True while the camera follows the puck. The Recenter button shows only when it is false.
     var cameraFollowing by remember { mutableStateOf(true) }
     val showRecenter = !cameraFollowing
     val density = LocalDensity.current
     val bottomBarInset = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
-    val peekContentHeight = SHEET_PEEK_CONTENT_HEIGHT
+    // Compact collapsed peek: drag handle and the "Where to?" search bar only. Floating
+    // controls (speed HUD, Recenter) sit just above this same height, plus the navigation inset.
+    val peekContentHeight = WHERE_TO_COLLAPSED_CONTENT_HEIGHT
     // The sheet is out of the way during navigation, route preview, and place details.
     val sheetPeekHeight = if (isNavigating || previewActive || placeDetailsActive) {
         0.dp
@@ -308,18 +402,43 @@ fun MapScreen(
         searchViewModel.onSearchFieldFocusChanged(false)
     }
 
+    fun closeShortcutAddressSearch() {
+        val setup = shortcutSetup ?: return
+        hideSearchInput()
+        searchViewModel.onQueryChange("")
+        shortcutSetup = setup.closeAddressSearch()
+        sheetExpanded = false
+        scope.launch { sheetState.partialExpand() }
+    }
+
+    fun cancelShortcutSetup() {
+        shortcutSetup = null
+        hideSearchInput()
+        searchViewModel.onQueryChange("")
+        sheetExpanded = false
+        scope.launch { sheetState.partialExpand() }
+    }
+
     fun collapseSheet() {
         hideSearchInput()
-        shortcutTarget = null
+        val setup = shortcutSetup
+        if (setup != null && setup.addressSearchOpen) {
+            shortcutSetup = setup.closeAddressSearch()
+        }
         searchViewModel.onQueryChange("")
         scope.launch { sheetState.partialExpand() }
     }
 
     fun selectPlace(place: PlaceResult) {
-        val target = shortcutTarget
-        if (target != null) {
-            savedPlacesViewModel.onShortcutChanged(target, place)
-            shortcutTarget = null
+        val setup = shortcutSetup
+        if (setup != null && setup.addressSearchOpen) {
+            // Choosing a result for Home or Work fills the card's draft; Save still persists it.
+            shortcutSetup = setup.selectSearchResult(place)
+            hideSearchInput()
+            searchViewModel.onQueryChange("")
+            sheetExpanded = false
+            scope.launch { sheetState.partialExpand() }
+            return
         }
         savedPlacesViewModel.onPlaceChosen(place)
         hideSearchInput()
@@ -330,8 +449,22 @@ fun MapScreen(
     }
 
     fun resetSearch() {
+        if (shortcutSetup?.addressSearchOpen == true) {
+            closeShortcutAddressSearch()
+        } else {
+            searchViewModel.onQueryChange("")
+            collapseSheet()
+        }
+    }
+
+    fun openShortcutAddressSearch() {
+        val setup = shortcutSetup ?: return
+        shortcutSetup = setup.openAddressSearch()
         searchViewModel.onQueryChange("")
-        collapseSheet()
+        scope.launch {
+            sheetState.expand()
+            focusSignal += 1
+        }
     }
 
     fun chooseShortcut(shortcut: PlaceShortcut) {
@@ -339,13 +472,32 @@ fun MapScreen(
         if (saved != null) {
             selectPlace(saved)
         } else {
-            shortcutTarget = shortcut
-            searchViewModel.onQueryChange("")
-            scope.launch {
-                sheetState.expand()
-                focusSignal += 1
-            }
+            // Unset Home or Work opens the modal card; the keyboard stays closed until Search is tapped.
+            shortcutSetup = shortcutSetupFor(shortcut, savedPlaces)
         }
+    }
+
+    fun editShortcut(shortcut: PlaceShortcut) {
+        shortcutSetup = shortcutSetupFor(shortcut, savedPlaces)
+    }
+
+    fun saveShortcutSetup() {
+        val setup = shortcutSetup ?: return
+        val place = when (setup.selection) {
+            ShortcutSetupSelection.CURRENT_LOCATION -> {
+                val location = uiState.userLocation ?: return
+                currentLocationPlace(location, context.getString(R.string.shortcut_current_location_name))
+            }
+            else -> setup.draft ?: return
+        }
+        savedPlacesViewModel.onShortcutChanged(setup.shortcut, place)
+        shortcutSetup = null
+    }
+
+    fun removeShortcutSetup() {
+        val setup = shortcutSetup ?: return
+        savedPlacesViewModel.onShortcutChanged(setup.shortcut, null)
+        shortcutSetup = null
     }
 
     // When the user pulls the sheet back down to the peek state, drop focus, hide the keyboard,
@@ -357,8 +509,11 @@ fun MapScreen(
                 sheetExpanded = value == SheetValue.Expanded
                 if (!sheetExpanded) {
                     hideSearchInput()
-                    shortcutTarget = null
                     searchViewModel.onQueryChange("")
+                    val setup = shortcutSetup
+                    if (setup != null && setup.addressSearchOpen) {
+                        shortcutSetup = setup.closeAddressSearch()
+                    }
                 }
             }
     }
@@ -368,19 +523,22 @@ fun MapScreen(
     // ending the trip, so only the End button or choosing a new destination leaves navigation.
     BackHandler(
         enabled = isNavigating || previewActive || placeDetailsActive || sheetExpanded ||
-            searchState.isFieldFocused || shortcutTarget != null,
+            searchState.isFieldFocused || shortcutSetup != null,
     ) {
         when {
             isNavigating -> Unit
+            shortcutSetup?.addressSearchOpen == true -> closeShortcutAddressSearch()
             searchState.isFieldFocused -> resetSearch()
             previewActive -> searchViewModel.onRoutePreviewDismissed()
             placeDetailsActive -> searchViewModel.onPlaceDetailsDismissed()
+            shortcutSetup != null -> cancelShortcutSetup()
             else -> collapseSheet()
         }
     }
 
+    Box(modifier = modifier.fillMaxSize()) {
     BottomSheetScaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         scaffoldState = scaffoldState,
         sheetPeekHeight = sheetPeekHeight,
         sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -392,7 +550,7 @@ fun MapScreen(
                 WhereToSheet(
                     searchState = searchState,
                     savedPlaces = savedPlaces,
-                    shortcutTarget = shortcutTarget,
+                    shortcutTarget = shortcutSearchTarget,
                     isExpanded = sheetExpanded,
                     focusSignal = focusSignal,
                     onQueryChange = searchViewModel::onQueryChange,
@@ -403,7 +561,8 @@ fun MapScreen(
                     onPlaceClick = ::selectPlace,
                     onBackClick = ::resetSearch,
                     onShortcutClick = ::chooseShortcut,
-                    onCancelShortcut = ::collapseSheet,
+                    onCancelShortcut = ::cancelShortcutSetup,
+                    onShortcutLongClick = ::editShortcut,
                 )
             }
         },
@@ -418,13 +577,18 @@ fun MapScreen(
                 recenterRequest = uiState.recenterRequest,
                 routeOverlay = routeOverlay,
                 placePin = placePin,
+                savedPins = savedPins,
                 offRoute = navigation?.isOffRoute == true,
                 routeTraveledMeters = navigation?.takeIf { !it.isOffRoute }?.traveledMeters,
                 locationPuck = locationPuck,
                 alertOverlay = alertOverlay,
                 spotlightLocation = tappedAlert?.location,
                 onSpotlightPositionChanged = { position -> spotlightPosition = position },
+                upcomingCallouts = upcomingCallouts,
+                onPuckScreenPositionChanged = { position -> puckScreenPosition = position },
+                onCameraZoomChanged = { zoom -> cameraZoom = zoom },
                 onAlertTapped = viewModel::onAlertTapped,
+                onMapTapped = viewModel::onMapTapped,
                 onCameraTapped = viewModel::onCameraTapped,
                 onRouteTapped = searchViewModel::onRouteSelected,
                 onMapCenterChanged = viewModel::onMapCenterChanged,
@@ -436,6 +600,15 @@ fun MapScreen(
             AlertSpotlightOverlay(
                 position = if (tappedAlert != null) spotlightPosition else null,
                 modifier = Modifier.fillMaxSize(),
+            )
+            // Compact current-street pill under the puck, above the map and below the controls.
+            // It has no pointer input, so map gestures still work.
+            CurrentStreetPill(
+                streetName = currentStreetName,
+                puckPosition = puckScreenPosition,
+                puckRadiusPx = with(density) { PhoneNavCameraConfig.PUCK_OUTER_RADIUS_DP.dp.toPx() },
+                modifier = Modifier.fillMaxSize(),
+                cameraZoom = cameraZoom,
             )
 
             if (navigation != null) {
@@ -462,6 +635,7 @@ fun MapScreen(
                             icon = navigation.step?.icon ?: ManeuverIcon.STRAIGHT,
                             distanceMeters = navigation.distanceToStepMeters,
                             isRerouting = navigation.isOffRoute,
+                            nextStepPreview = followUpPreview(navigation.step, navigation.nextStep),
                             modifier = Modifier.fillMaxWidth(),
                         )
                         // A tapped alert opens the full card below the banner. A passive pop-up
@@ -473,7 +647,7 @@ fun MapScreen(
                                 userLocation = uiState.userLocation?.coordinate,
                                 thumbsUpActive = tappedAlert.id in uiState.confirmedAlertIds,
                                 onThumbsUpClick = { viewModel.onAlertThumbsUp(tappedAlert.id) },
-                                onDismiss = viewModel::onAlertDismissed,
+                                onNotThereClick = { viewModel.onAlertNotThere(tappedAlert.id) },
                             )
                         } else if (passiveAlert != null) {
                             Spacer(Modifier.height(8.dp))
@@ -498,7 +672,6 @@ fun MapScreen(
                             CameraDetailsCard(
                                 camera = selectedCamera,
                                 userLocation = uiState.userLocation?.coordinate,
-                                onDismiss = viewModel::onCameraDismissed,
                             )
                             Spacer(Modifier.height(10.dp))
                         }
@@ -602,7 +775,7 @@ fun MapScreen(
                             userLocation = uiState.userLocation?.coordinate,
                             thumbsUpActive = tappedAlert.id in uiState.confirmedAlertIds,
                             onThumbsUpClick = { viewModel.onAlertThumbsUp(tappedAlert.id) },
-                            onDismiss = viewModel::onAlertDismissed,
+                            onNotThereClick = { viewModel.onAlertNotThere(tappedAlert.id) },
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(start = 16.dp, end = 16.dp, top = 12.dp),
@@ -631,7 +804,6 @@ fun MapScreen(
                                 CameraDetailsCard(
                                     camera = selectedCamera,
                                     userLocation = uiState.userLocation?.coordinate,
-                                    onDismiss = viewModel::onCameraDismissed,
                                 )
                                 Spacer(Modifier.height(10.dp))
                             } else if (passiveAlert != null && !showTappedAlert) {
@@ -706,6 +878,27 @@ fun MapScreen(
                     )
                 }
             }
+        }
+    }
+        val setupCard = shortcutSetup
+        if (setupCard != null && !setupCard.addressSearchOpen) {
+            ShortcutSetupCard(
+                state = setupCard,
+                userLocation = uiState.userLocation,
+                onUseCurrentLocation = {
+                    val location = uiState.userLocation
+                    if (location != null) {
+                        shortcutSetup = shortcutSetup?.selectCurrentLocation(
+                            location,
+                            context.getString(R.string.shortcut_current_location_name),
+                        )
+                    }
+                },
+                onSearchClick = ::openShortcutAddressSearch,
+                onSaveClick = ::saveShortcutSetup,
+                onCancelClick = ::cancelShortcutSetup,
+                onRemoveClick = ::removeShortcutSetup,
+            )
         }
     }
 }

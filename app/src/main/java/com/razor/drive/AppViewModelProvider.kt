@@ -26,10 +26,12 @@ object AppViewModelProvider {
                 settingsRepository = container.settingsRepository,
                 styleAssetSource = container.mapStyleAssetSource,
                 locationSource = container.locationSource,
+                locationSeedStore = container.locationSeedStore,
                 alertRepository = container.roadAlertRepository,
                 deFlockRepository = container.deFlockCameraRepository,
                 speedLimitRepository = container.speedLimitRepository,
                 alertVoice = container.alertVoice,
+                roadNameRepository = container.roadNameRepository,
             )
         }
         initializer {

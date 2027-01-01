@@ -77,6 +77,10 @@ class SettingsViewModel(
         viewModelScope.launch { settingsRepository.setAlertHazards(enabled) }
     }
 
+    fun setAlertStoppedCars(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAlertStoppedCars(enabled) }
+    }
+
     fun setAlertRoadworks(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setAlertRoadworks(enabled) }
     }

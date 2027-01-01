@@ -25,6 +25,12 @@ interface RoadAlertRepository {
      */
     suspend fun thumbsUp(alertId: String): Boolean = false
 
+    /**
+     * Tells Waze that the report [alertId] is not there. Returns true only when Waze accepts it.
+     * Feed-only reports such as map closures keep the default false result.
+     */
+    suspend fun notThere(alertId: String): Boolean = false
+
     /** Drops the retained reports, anonymous session, and cached data. */
     fun clear()
 }
@@ -103,6 +109,8 @@ class WazeRoadAlertRepository(
         }
 
     override suspend fun thumbsUp(alertId: String): Boolean = driverReports.thumbsUp(alertId)
+
+    override suspend fun notThere(alertId: String): Boolean = driverReports.notThere(alertId)
 
     override fun clear() {
         generation.incrementAndGet()

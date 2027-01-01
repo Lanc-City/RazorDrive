@@ -174,6 +174,13 @@ fun WazeAlertsSettingsScreen(
                     onCheckedChange = viewModel::setAlertHazards,
                 )
                 AlertCategorySwitch(
+                    title = stringResource(R.string.alert_stopped_cars),
+                    summary = stringResource(R.string.alert_stopped_cars_summary),
+                    checked = settings.alertStoppedCars,
+                    enabled = liveWaze,
+                    onCheckedChange = viewModel::setAlertStoppedCars,
+                )
+                AlertCategorySwitch(
                     title = stringResource(R.string.alert_roadworks),
                     summary = stringResource(R.string.alert_roadworks_summary),
                     checked = settings.alertRoadworks,

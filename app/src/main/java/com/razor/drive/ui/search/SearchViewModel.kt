@@ -12,6 +12,7 @@ import com.razor.drive.data.voice.NavigationVoice
 import com.razor.drive.model.DefaultLocation
 import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
+import com.razor.drive.model.ManeuverIcon
 import com.razor.drive.model.OffRouteDetector
 import com.razor.drive.model.OffRouteTuning
 import com.razor.drive.model.PlaceResult
@@ -23,6 +24,7 @@ import com.razor.drive.model.SearchFailure
 import com.razor.drive.model.UserLocation
 import com.razor.drive.model.preferredRoute
 import com.razor.drive.model.shortestAngleDelta
+import com.razor.drive.ui.navigation.FinalApproachPolicy
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
@@ -40,6 +42,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Owns the search field, the debounced key-free place search, the driving route preview, and
@@ -91,16 +94,23 @@ import kotlinx.coroutines.launch
  * turn point with [OffRouteDetector]. The 50 ft distance is only the fallback: a fix past the turn
  * point along the incoming road, or a fix that turns away from the route while the distance
  * grows, confirms off-route at once even under 50 ft. A single noisy fix just past 50 ft with the
- * heading still on the road does not confirm; two good fixes in a row past it do. Then
- * [NavigationUiState.isOffRoute] turns true, so the map puck follows the real fixes instead of the
- * old line, the old maneuver step is cleared (locked out), the banner says that a new route is
- * being found, and the old ETA and voice pause. A new route is requested at once from the latest
- * GPS position and heading, with [REROUTE_COOLDOWN_MILLIS] between automatic attempts so failures
- * do not loop. Two good fixes in a row back on the current route line resume guidance and drop
- * the pending reroute. When the new route arrives it replaces the active route line, remaining
- * distance, ETA, and turn-by-turn instructions. Its banner is seeded from the newest fix snapped
- * onto the new route, so no step from the previous route is left on screen. Progress along the
- * route never slips backwards on GPS noise.
+ * heading still on the road does not confirm; two good fixes in a row past it do. Fixes with an
+ * accuracy radius above [OffRouteTuning.maxAccuracyMeters] are ignored by guidance, just as they
+ * are by the puck and the off-route detector. Then [NavigationUiState.isOffRoute] turns true, so
+ * the map puck follows the real fixes instead of the old line, the old maneuver step is cleared
+ * (locked out), the banner says that a new route is being found, and the old ETA and voice pause.
+ * While off-route the old route's progress stays frozen where the driver left it, so a detour
+ * cannot push the old banner or trimmed line ahead. A new route is requested at once from the
+ * latest good GPS position and heading. Each request is abandoned after [REROUTE_TIMEOUT_MILLIS],
+ * and [REROUTE_COOLDOWN_MILLIS] separates failed automatic attempts so a slow or failed request never
+ * blocks or loops a retry. Two good fixes in a row back on the current route line resume guidance
+ * at the real position and drop the pending reroute. When the new route arrives it replaces the
+ * active route line, remaining distance, ETA, and turn-by-turn instructions. The reroute is
+ * streamed: as soon as the live corridor route returns, its line replaces the old one and the
+ * off-route state ends, even while the turn sources still run. When the turn steps arrive they are
+ * added to that same route, so a slow turn source cannot leave the screen on "Rerouting…". Its
+ * banner is seeded from the newest good fix snapped onto the new route, so no step from the
+ * previous route is left on screen. Progress along the route never slips backwards on GPS noise.
  *
  * @param placeDetailsRepository Loads extra details for the selected place when a provider has them.
  * @param navigationVoice Speaks turn-by-turn instructions. Defaults to a silent voice.
@@ -262,34 +272,59 @@ class SearchViewModel(
         }
     }
 
-    /** Applies one fix to the active route: progress on route, or detection and rerouting off it. */
+    /**
+     * Applies one fix to the active route: progress on route, or detection and rerouting off it.
+     * Coarse fixes are ignored, so they cannot move progress, confirm off-route, or seed a reroute.
+     */
     private fun onNavigationFix(active: ActiveNavigation, fix: UserLocation) {
+        if (!isUsableFix(fix)) return
         if (active.tracker.isOffRoute) {
             onOffRouteFix(active, fix)
             return
         }
-        val progress = active.progressTracker.update(fix.coordinate, fix.speedMph)
+        // Match the fix without moving progress first, so a fix that confirms off-route cannot
+        // push the old route's progress forward before the driver's detour is even known.
+        val match = active.progressTracker.update(fix.coordinate, fix.speedMph, advanceTraveled = false)
+        // Near the destination, minor GPS offset or heading jitter must not trigger a premature
+        // reroute. Guidance stays on the route and arrival proceeds normally.
+        if (!FinalApproachPolicy.allowsOffRouteConfirmation(match.projectedRemainingDistanceMeters)) {
+            active.tracker.reset()
+            active.rejoinFixes = 0
+            val progress = active.progressTracker.update(fix.coordinate, fix.speedMph)
+            val state = navigationStateFor(active, progress)
+            _navigationState.value = state
+            announceManeuver(state)
+            return
+        }
         val offRoute = active.tracker.onFix(
-            distanceFromRouteMeters = progress.distanceFromRouteMeters,
+            distanceFromRouteMeters = match.distanceFromRouteMeters,
             headingDegrees = fix.headingDegrees,
-            routeHeadingDegrees = progress.routeHeadingDegrees,
+            routeHeadingDegrees = match.routeHeadingDegrees,
             speedMph = fix.speedMph,
             accuracyMeters = fix.accuracyMeters,
-            maneuverOvershootMeters = progress.maneuverOvershootMeters,
-            maneuverEntryHeadingDegrees = progress.maneuverEntryHeadingDegrees,
-            maneuverExitHeadingDegrees = progress.maneuverExitHeadingDegrees,
+            maneuverOvershootMeters = match.maneuverOvershootMeters,
+            maneuverEntryHeadingDegrees = match.maneuverEntryHeadingDegrees,
+            maneuverExitHeadingDegrees = match.maneuverExitHeadingDegrees,
         )
         if (offRoute) {
-            // Keep the old remaining distance and ETA until the new route arrives, and stop voice
-            // guidance on the route the driver has left. The old maneuver step is locked out so
-            // the banner cannot show a stale instruction while the reroute is in progress, and
-            // the map puck follows the real fixes meanwhile.
+            // Keep the old remaining distance, ETA, and frozen progress until the new route
+            // arrives, and stop voice guidance on the route the driver has left. The old maneuver
+            // step is locked out so the banner cannot show a stale instruction while the reroute
+            // is in progress, and the map puck follows the real fixes meanwhile.
             active.rejoinFixes = 0
             _navigationState.value = reroutingState(_navigationState.value)
+            // A streamed route was already shown by the running reroute and the driver has left
+            // it before its turn steps arrived: stop waiting for those steps and start a fresh
+            // reroute from this fix instead.
+            if (active.rerouteRouteShown) {
+                rerouteJob?.cancel()
+                rerouteJob = null
+            }
             ensureReroute(active)
             return
         }
         active.rejoinFixes = 0
+        val progress = active.progressTracker.update(fix.coordinate, fix.speedMph)
         val state = navigationStateFor(active, progress)
         _navigationState.value = state
         announceManeuver(state)
@@ -303,7 +338,11 @@ class SearchViewModel(
      * reroute is ensured.
      */
     private fun onOffRouteFix(active: ActiveNavigation, fix: UserLocation) {
-        val progress = active.progressTracker.update(fix.coordinate, fix.speedMph)
+        if (!isUsableFix(fix)) return
+        // Progress stays frozen where the driver left the route while off-route, so a detour
+        // cannot push the old route's banner or trimmed line ahead of the driver. Only the fix
+        // that confirms the rejoin advances progress, to the driver's real position on the line.
+        val progress = active.progressTracker.update(fix.coordinate, fix.speedMph, advanceTraveled = false)
         if (canRejoinRoute(fix, progress)) {
             active.rejoinFixes++
             if (active.rejoinFixes >= REJOIN_CONFIRM_FIXES) {
@@ -311,7 +350,8 @@ class SearchViewModel(
                 rerouteJob = null
                 active.tracker.reset()
                 active.rejoinFixes = 0
-                _navigationState.value = navigationStateFor(active, progress)
+                val rejoined = active.progressTracker.update(fix.coordinate, fix.speedMph)
+                _navigationState.value = navigationStateFor(active, rejoined)
                 return
             }
         } else {
@@ -320,10 +360,14 @@ class SearchViewModel(
         ensureReroute(active)
     }
 
-    /** True when [fix] sits on the current route line as well as a good fix can show. */
+    /** True when [fix] is accurate enough to advance guidance, off-route checks, and reroutes. */
+    private fun isUsableFix(fix: UserLocation): Boolean =
+        fix.accuracyMeters <= offRouteTuning.maxAccuracyMeters
+
+    /** True when [fix] sits on the current route line within the fix's own accuracy radius. */
     private fun canRejoinRoute(fix: UserLocation, progress: RouteProgress): Boolean {
         if (fix.accuracyMeters > offRouteTuning.maxAccuracyMeters) return false
-        if (progress.distanceFromRouteMeters > offRouteTuning.offRouteDistanceMeters) return false
+        if (progress.distanceFromRouteMeters > offRouteTuning.offRouteDistanceMetersFor(fix.accuracyMeters)) return false
         if (progress.maneuverOvershootMeters > offRouteTuning.maneuverPassMarginMeters) return false
         val heading = fix.headingDegrees?.toDouble() ?: return true
         if (fix.speedMph < offRouteTuning.minHeadingSpeedMph) return true
@@ -332,34 +376,114 @@ class SearchViewModel(
     }
 
     /**
-     * Starts one automatic reroute at once when none is in flight, using the latest GPS fix. The
-     * job itself is the in-progress marker: it clears when the job ends, so a failed request can
-     * never leave a stale flag behind. After each attempt the job waits out the cooldown before
-     * another automatic attempt may start.
+     * Starts one automatic reroute at once when none is in flight, using the latest good GPS fix.
+     * The job itself is the in-progress marker: it clears when the job ends, so a failed or timed
+     * out request can never leave a stale flag behind. Route updates are streamed: the first
+     * fitting route (often the corridor line without steps) goes on the map at once and ends the
+     * off-route state, and a later update adds the turn steps to the same route.
+     *
+     * Each route is checked against the newest good fix at the moment it arrives. A route from an
+     * older fix that no longer fits the driver is held back, not shown: the job keeps listening in
+     * the same request, so a fitting option in a later update can still be used, and when the
+     * request ends without a shown route the next attempt follows after [REROUTE_RETRY_MILLIS]
+     * instead of the failure cooldown. That lets the next fix start a fresh request from where the
+     * driver really is, instead of the screen flashing an unusable route every 8 seconds. A
+     * request that runs longer than [REROUTE_TIMEOUT_MILLIS] is abandoned, and errors, timeouts,
+     * and empty replies still wait out [REROUTE_COOLDOWN_MILLIS].
      */
     private fun ensureReroute(active: ActiveNavigation) {
         if (rerouteJob?.isActive == true) return
         rerouteJob = viewModelScope.launch {
             if (activeNavigation !== active || !isActive) return@launch
-            val fix = userLocation.value ?: return@launch
-            val routes = try {
-                routingService.drivingRoutes(
-                    origin = fix.coordinate,
-                    destination = active.destination.coordinate,
-                    originHeadingDegrees = fix.headingDegrees,
-                    preferences = active.preferences,
-                )
+            val fix = userLocation.value?.takeIf(::isUsableFix) ?: return@launch
+            var routeShown = false
+            var hadRoutes = false
+            try {
+                withTimeoutOrNull(REROUTE_TIMEOUT_MILLIS) {
+                    routingService.drivingRouteUpdates(
+                        origin = fix.coordinate,
+                        destination = active.destination.coordinate,
+                        originHeadingDegrees = fix.headingDegrees,
+                        preferences = active.preferences,
+                    ).collect { routes ->
+                        if (routes.isEmpty()) return@collect
+                        if (activeNavigation !== active || !isActive) return@collect
+                        hadRoutes = true
+                        if (!routeShown) {
+                            val latest = userLocation.value?.takeIf(::isUsableFix) ?: fix
+                            val fitting = routes.filter { rerouteFits(it, latest) }
+                            if (fitting.isEmpty()) return@collect
+                            applyReroute(active, fitting, fix)
+                            routeShown = true
+                            active.rerouteRouteShown = true
+                        } else {
+                            applyRerouteSteps(active, routes)
+                        }
+                    }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                emptyList()
+                // Keep the off-route state as it is; the next attempt follows after the cooldown.
+            } finally {
+                active.rerouteRouteShown = false
             }
             if (activeNavigation !== active || !isActive) return@launch
-            if (routes.isNotEmpty()) {
-                applyReroute(active, routes, fix)
-            }
-            delay(REROUTE_COOLDOWN_MILLIS)
+            delay(if (routeShown || hadRoutes) REROUTE_RETRY_MILLIS else REROUTE_COOLDOWN_MILLIS)
         }
+    }
+
+    /**
+     * True when [candidate] still fits the driver at [fix], so showing it cannot leave the banner
+     * and the line on a route the car has left. The fix must sit on the new route line within its
+     * own accuracy radius, and the driver must not have already gone straight past the route's
+     * next turn: that is the shape of a route computed from an older fix (for example one that
+     * says "Turn right Now" for a corner behind the car). A route whose line points back the other
+     * way while the car moves on is also held back, since the next fix would put the car off it at
+     * once. The distance limit matches the off-route rule, so a loose fix that kept the app on the
+     * old route cannot keep rejecting every new route either. While the car moves slower than
+     * [OffRouteTuning.minHeadingSpeedMph] there is no heading to judge and the off-route rule is
+     * off, so the reply is shown as long as its line is within [REROUTE_SLOW_FIT_METERS] of the
+     * fix (or its accuracy radius, when larger): a parked car with a biased fix is never left on
+     * "Rerouting…" with the route line hidden.
+     */
+    private fun rerouteFits(candidate: DrivingRoute, fix: UserLocation): Boolean {
+        val progress = RouteProgressTracker(candidate).update(
+            fix.coordinate,
+            fix.speedMph,
+            advanceTraveled = false,
+        )
+        val distanceLimit = if (fix.speedMph < offRouteTuning.minHeadingSpeedMph) {
+            maxOf(offRouteTuning.offRouteDistanceMetersFor(fix.accuracyMeters), REROUTE_SLOW_FIT_METERS)
+        } else {
+            offRouteTuning.offRouteDistanceMetersFor(fix.accuracyMeters)
+        }
+        if (progress.distanceFromRouteMeters > distanceLimit) return false
+        val offRouteNow = OffRouteDetector(offRouteTuning).onFix(
+            distanceFromRouteMeters = progress.distanceFromRouteMeters,
+            headingDegrees = fix.headingDegrees,
+            routeHeadingDegrees = progress.routeHeadingDegrees,
+            speedMph = fix.speedMph,
+            accuracyMeters = fix.accuracyMeters,
+            maneuverOvershootMeters = progress.maneuverOvershootMeters,
+            maneuverEntryHeadingDegrees = progress.maneuverEntryHeadingDegrees,
+            maneuverExitHeadingDegrees = progress.maneuverExitHeadingDegrees,
+        )
+        if (offRouteNow) return false
+        return !routePointsBackAtDriver(progress, fix)
+    }
+
+    /**
+     * True when [progress] on a candidate route heads nearly opposite to the moving driver. The
+     * check is skipped near a turn of the candidate, where its heading changes from the incoming
+     * to the outgoing road.
+     */
+    private fun routePointsBackAtDriver(progress: RouteProgress, fix: UserLocation): Boolean {
+        if (fix.speedMph < offRouteTuning.minHeadingSpeedMph) return false
+        if (progress.maneuverEntryHeadingDegrees != null && progress.maneuverExitHeadingDegrees != null) return false
+        val heading = fix.headingDegrees?.toDouble() ?: return false
+        val routeHeading = progress.routeHeadingDegrees ?: return false
+        return abs(shortestAngleDelta(heading, routeHeading)) >= REROUTE_REVERSE_HEADING_DEGREES
     }
 
     /**
@@ -374,7 +498,8 @@ class SearchViewModel(
      * screen, and the new route's line, progress, and banner all agree on the latest fix.
      */
     private fun applyReroute(active: ActiveNavigation, routes: List<DrivingRoute>, fix: UserLocation) {
-        val latest = userLocation.value ?: fix
+        // A coarse fix can arrive while the request is in flight; seed from the newest good one.
+        val latest = userLocation.value?.takeIf(::isUsableFix) ?: fix
         val offer = routeOffer(routes, active.preferences)
         val selected = offer.selected
         active.route = selected
@@ -391,14 +516,49 @@ class SearchViewModel(
     }
 
     /**
+     * Adds the turn steps that arrive after the corridor route was already shown on the map. The
+     * route option already selected is kept by id, so the line never swaps to another option in
+     * the middle of a reroute. Progress is re-seeded from the newest good fix on the enriched
+     * route and never slips behind the progress already shown; the first new maneuver is then
+     * announced like a fresh guidance start. If the driver has already left the shown route, the
+     * update is dropped so it cannot clear the newer off-route state.
+     */
+    private fun applyRerouteSteps(active: ActiveNavigation, routes: List<DrivingRoute>) {
+        if (activeNavigation !== active) return
+        if (active.tracker.isOffRoute) return
+        val current = active.route
+        val enriched = routes.firstOrNull { it.id == current.id } ?: return
+        if (enriched == current) return
+        val previousTraveled = _navigationState.value?.traveledMeters ?: 0.0
+        active.route = enriched
+        active.progressTracker = RouteProgressTracker(enriched, initialTraveledMeters = previousTraveled)
+        active.rejoinFixes = 0
+        val latest = userLocation.value?.takeIf(::isUsableFix)
+        val progress = if (latest != null) {
+            active.progressTracker.update(latest.coordinate, latest.speedMph)
+        } else {
+            // No fresh fix to snap right now: keep the shown progress and use the new steps.
+            active.progressTracker.update(enriched.geometry.first(), speedMph = 0f, advanceTraveled = false)
+        }
+        val state = navigationStateFor(active, progress)
+        val base = (_routeState.value as? RouteUiState.Ready)?.preview
+        val offer = offerWithSelected(routes, enriched)
+        publishReroutedPreview(active, offer.routes, enriched, base?.origin ?: enriched.geometry.first())
+        _navigationState.value = state
+        announceManeuver(state)
+    }
+
+    /**
      * Locks the banner while a reroute is in progress. The step from the route the driver left is
      * cleared, so no stale instruction, distance, or icon is shown or spoken. The remaining
      * distance and ETA stay as they were until the new route arrives.
      */
     private fun reroutingState(current: NavigationUiState?): NavigationUiState? = current?.copy(
         step = null,
+        nextStep = null,
         distanceToStepMeters = 0.0,
         isOffRoute = true,
+        currentRoadName = "",
     )
 
     /**
@@ -630,15 +790,34 @@ class SearchViewModel(
 
     private fun navigationStateFor(active: ActiveNavigation, progress: RouteProgress): NavigationUiState {
         val remainingSeconds = progress.remainingDurationSeconds
+        val destination = active.destination.coordinate
+        val rawStep = active.route.steps.getOrNull(progress.stepIndex)
+        val rawNextStep = active.route.steps.getOrNull(progress.stepIndex + 1)
         return NavigationUiState(
             destinationName = active.destination.name,
-            step = active.route.steps.getOrNull(progress.stepIndex),
+            step = rawStep?.let { FinalApproachPolicy.adjustedArrivalStep(active.route, destination, it) },
+            nextStep = rawNextStep?.let { FinalApproachPolicy.adjustedArrivalStep(active.route, destination, it) },
             distanceToStepMeters = progress.distanceToStepMeters,
             remainingDistanceMeters = progress.remainingDistanceMeters,
             remainingDurationSeconds = remainingSeconds,
             etaEpochMillis = nowMillis() + (remainingSeconds * MILLIS_PER_SECOND).toLong(),
             traveledMeters = progress.traveledMeters,
+            stepIndex = progress.stepIndex,
+            currentRoadName = routeRoadName(active.route, progress.stepIndex),
         )
+    }
+
+    /**
+     * Road the driver is on along [route] just before the banner step at [stepIndex]. Each step's
+     * roadName names the road followed after its maneuver, so the previous step names the road
+     * currently being driven. Arrival steps and missing steps yield an empty name.
+     */
+    private fun routeRoadName(route: DrivingRoute, stepIndex: Int): String {
+        if (route.steps.isEmpty()) return ""
+        val index = (stepIndex - 1).coerceIn(0, route.steps.lastIndex)
+        val step = route.steps[index]
+        if (step.icon == ManeuverIcon.ARRIVE) return ""
+        return step.roadName.trim()
     }
 
     /**
@@ -768,6 +947,11 @@ class SearchViewModel(
      */
     private fun routeOffer(routes: List<DrivingRoute>, preferences: RoutePreferences): RouteOffer {
         val selected = preferredRoute(routes, preferences) ?: routes.first()
+        return offerWithSelected(routes, selected)
+    }
+
+    /** Keeps at most [MAX_ROUTE_OPTIONS] fastest routes, with [selected] always one of them. */
+    private fun offerWithSelected(routes: List<DrivingRoute>, selected: DrivingRoute): RouteOffer {
         val fastest = routes.take(MAX_ROUTE_OPTIONS)
         val offered = if (fastest.any { it.id == selected.id }) {
             fastest
@@ -827,6 +1011,9 @@ class SearchViewModel(
 
         /** Consecutive good fixes back on [route] while off-route. */
         var rejoinFixes: Int = 0
+
+        /** True while a reroute job has shown its route and still waits for its turn steps. */
+        var rerouteRouteShown: Boolean = false
     }
 
     private companion object {
@@ -844,5 +1031,21 @@ class SearchViewModel(
     }
 }
 
-/** Minimum time between automatic reroute attempts, including after a failed request. */
+/** Minimum time between automatic reroute attempts after a failed, timed out, or empty reply. */
 internal const val REROUTE_COOLDOWN_MILLIS = 8_000L
+
+/** Short pause before the next automatic attempt after a request that returned routes. */
+internal const val REROUTE_RETRY_MILLIS = 1_000L
+
+/** Heading difference at which a moving driver counts as going against a candidate route. */
+private const val REROUTE_REVERSE_HEADING_DEGREES = 120.0
+
+/**
+ * Largest distance from the reply's line, in meters, that still lets a reply be shown while the
+ * driver moves slower than the heading speed. Covers a biased fix of a parked car; a reply line
+ * farther away than this is more likely from an older moving fix the car has left.
+ */
+private const val REROUTE_SLOW_FIT_METERS = 50.0
+
+/** Longest a single automatic reroute request may run before it is abandoned and retried. */
+internal const val REROUTE_TIMEOUT_MILLIS = 20_000L

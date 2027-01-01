@@ -1,7 +1,9 @@
 package com.razor.drive.ui.search
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +25,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -58,6 +59,38 @@ val SheetContainerColor = Color(0xFF17181C)
 val SheetContentColor = Color(0xFFF3F4F6)
 
 /**
+ * Height of the compact collapsed sheet content above the navigation bar inset: the drag handle,
+ * the "Where to?" search bar, and a small bottom margin. Floating map controls use this same
+ * height so they sit cleanly above the collapsed sheet.
+ */
+val WHERE_TO_COLLAPSED_CONTENT_HEIGHT = 84.dp
+
+/** Which parts of the "Where to?" sheet are visible at the current detent and search state. */
+data class WhereToSheetContentState(
+    val compact: Boolean,
+    val showStatus: Boolean,
+    val showShortcuts: Boolean,
+    val showRecents: Boolean,
+    val showResults: Boolean,
+)
+
+/**
+ * The collapsed peek shows only the drag handle and search bar. Swiping the sheet up expands it
+ * and reveals the status line, Home/Work shortcuts, and recent destinations. An active search
+ * shows the status line and results list.
+ */
+fun whereToSheetContentState(isExpanded: Boolean, searchActive: Boolean): WhereToSheetContentState {
+    val compact = !isExpanded && !searchActive
+    return WhereToSheetContentState(
+        compact = compact,
+        showStatus = !compact,
+        showShortcuts = !compact && !searchActive,
+        showRecents = !compact && !searchActive,
+        showResults = !compact && searchActive,
+    )
+}
+
+/**
  * Dark Material color scheme used inside the bottom sheet, whatever the app theme is. It keeps the
  * sheet dark with readable light text and a soft blue accent for buttons, progress, and highlights.
  */
@@ -90,17 +123,19 @@ internal val SheetColorScheme = darkColorScheme(
  * Content of the dark, Waze-style pull-up "Where to?" bottom sheet. There is no bottom navigation
  * bar inside it.
  *
- * Resting look (peek state): a top drag handle, the "Where to?" search bar with no microphone
- * button, a subtle progress/status indicator below the bar, and Home and Work quick-action pills.
- * Bottom navigation bar insets sit below the pills, so the resting content is never clipped.
+ * Collapsed look (initial peek state): only the top drag handle and the "Where to?" search bar
+ * with no microphone button are visible, with the navigation bar inset below the bar.
+ *
+ * Expanded look (after swiping up): a subtle progress/status indicator sits below the bar,
+ * followed by Home and Work quick-action pills and the recent destinations list. When
+ * [shortcutTarget] is set, a banner asks the user to choose a place for Home or Work, and the next
+ * chosen place is saved as the draft in the Set Home / Set Work card. Long-pressing a set Home or
+ * Work pill opens that card to change or remove the saved place.
  *
  * Active look (while the search field has focus and the keyboard is open): the bar shows a back
  * arrow on the left and a clear (X) button on the right, a loading status line sits below the bar,
  * and a scrollable results list fills the space above the keyboard. Every result row opens the
- * place details sheet when tapped.
- *
- * Pulling the sheet up while resting shows the recent destinations list. When [shortcutTarget] is
- * set, a banner asks the user to choose a place for Home or Work, and the next chosen place is saved.
+ * place details sheet when tapped. Swiping the sheet down returns to the collapsed look.
  *
  * @param searchState Search text, focus, loading, and results state.
  * @param savedPlaces Home and Work shortcuts plus recent destinations.
@@ -112,6 +147,7 @@ internal val SheetColorScheme = darkColorScheme(
  * @param onPlaceClick Called when a result row or recent destination is tapped for place details.
  * @param onBackClick Called when the back arrow or the clear (X) button resets the search.
  * @param onShortcutClick Called when Home or Work is tapped.
+ * @param onShortcutLongClick Called when a Home or Work pill is long-pressed to edit it.
  * @param onCancelShortcut Called when the shortcut banner is cancelled.
  */
 @Composable
@@ -128,6 +164,7 @@ fun WhereToSheet(
     onShortcutClick: (PlaceShortcut) -> Unit,
     onCancelShortcut: () -> Unit,
     modifier: Modifier = Modifier,
+    onShortcutLongClick: (PlaceShortcut) -> Unit = {},
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -138,6 +175,7 @@ fun WhereToSheet(
         }
     }
     val searchActive = searchState.isFieldFocused
+    val content = whereToSheetContentState(isExpanded = isExpanded, searchActive = searchActive)
     // Give the active search more room above the keyboard; keep the resting sheet lower.
     val heightFraction = if (searchActive) 0.96f else 0.88f
 
@@ -176,63 +214,70 @@ fun WhereToSheet(
                 focusRequester = focusRequester,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Spacer(Modifier.height(6.dp))
-            SearchStatusIndicator(
-                state = searchState,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (searchActive) {
+            if (content.compact) {
+                // Collapsed peek: handle and search bar only, above the navigation bar inset.
                 Spacer(Modifier.height(8.dp))
-                SearchResultsList(
-                    state = searchState,
-                    onPlaceClick = onPlaceClick,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                )
+                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             } else {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ShortcutPill(
-                        label = stringResource(R.string.shortcut_home),
-                        onClick = { onShortcutClick(PlaceShortcut.HOME) },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Home,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    ShortcutPill(
-                        label = stringResource(R.string.shortcut_work),
-                        onClick = { onShortcutClick(PlaceShortcut.WORK) },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_shortcut_work),
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                Spacer(Modifier.height(6.dp))
+                if (content.showStatus) {
+                    SearchStatusIndicator(
+                        state = searchState,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-                if (isExpanded) {
-                    Spacer(Modifier.height(12.dp))
-                } else {
-                    // Resting sheet: the navigation bar inset fills the space below the pills, so
-                    // the recent destinations list starts below the visible peek area.
+                if (content.showResults) {
                     Spacer(Modifier.height(8.dp))
-                    Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+                    SearchResultsList(
+                        state = searchState,
+                        onPlaceClick = onPlaceClick,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.height(10.dp))
+                    if (content.showShortcuts) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ShortcutPill(
+                                label = stringResource(PlaceShortcut.HOME.labelRes),
+                                onClick = { onShortcutClick(PlaceShortcut.HOME) },
+                                onLongClick = { onShortcutLongClick(PlaceShortcut.HOME) },
+                            ) {
+                                Icon(
+                                    painter = painterResource(PlaceShortcut.HOME.iconRes),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            ShortcutPill(
+                                label = stringResource(PlaceShortcut.WORK.labelRes),
+                                onClick = { onShortcutClick(PlaceShortcut.WORK) },
+                                onLongClick = { onShortcutLongClick(PlaceShortcut.WORK) },
+                            ) {
+                                Icon(
+                                    painter = painterResource(PlaceShortcut.WORK.iconRes),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
+                    if (content.showRecents) {
+                        RecentDestinations(
+                            recents = savedPlaces.recents,
+                            onPlaceClick = onPlaceClick,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        )
+                    }
                 }
-                RecentDestinations(
-                    recents = savedPlaces.recents,
-                    onPlaceClick = onPlaceClick,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                )
             }
         }
     }
@@ -291,18 +336,20 @@ private fun ShortcutBanner(
 }
 
 /** Dark rounded quick-action pill for Home and Work. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ShortcutPill(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
     icon: @Composable () -> Unit,
 ) {
     Surface(
         modifier = modifier
             .height(40.dp)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         shape = CircleShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,

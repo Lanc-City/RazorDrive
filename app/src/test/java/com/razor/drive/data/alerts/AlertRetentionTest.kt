@@ -83,6 +83,26 @@ class AlertRetentionTest {
     }
 
     @Test
+    fun longLivedClosure_staysWhileItKeepsArrivingEvenWhenItsReportTimeIsOld() {
+        val retention = AlertRetention()
+        val oldClosure = alert(
+            "closure-1",
+            reportedAtMillis = now - 18L * 24 * 60 * 60 * 1000L,
+            category = RoadAlertCategory.CLOSURE,
+        )
+
+        val first = retention.ingest(AlertFeed(alerts = listOf(oldClosure)), now)
+        assertEquals("an old closure report from Waze must still show", listOf("closure-1"), first.alerts.map { it.id })
+
+        // The feed keeps reporting the closure, so it stays past the normal report age.
+        val later = retention.ingest(AlertFeed(alerts = listOf(oldClosure)), now + age + 1)
+        assertEquals(listOf("closure-1"), later.alerts.map { it.id })
+
+        // Once the closure stops arriving, it expires like any other report.
+        assertTrue(retention.ingest(null, now + 2 * age + 2).alerts.isEmpty())
+    }
+
+    @Test
     fun reportsWithoutPublishTime_expireFromWhenTheyWereFirstSeen() {
         val retention = AlertRetention()
         retention.ingest(AlertFeed(alerts = listOf(alert("no-time"))), now)

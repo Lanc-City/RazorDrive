@@ -66,6 +66,18 @@ class LocationFixTest {
     }
 
     @Test
+    fun locationFixOf_dropsRoughBearingButKeepsAccurateOrUnknownBearing() {
+        val rough = locationFixOf(48.8584, 2.2945, 5f, 10f, 90f, bearingAccuracyDegrees = 60f)!!
+        assertNull("a bearing the phone rates 60 degrees off must not be trusted", rough.headingDegrees)
+
+        val accurate = locationFixOf(48.8584, 2.2945, 5f, 10f, 90f, bearingAccuracyDegrees = 10f)!!
+        assertEquals(90f, accurate.headingDegrees!!, 0.001f)
+
+        val unknown = locationFixOf(48.8584, 2.2945, 5f, 10f, 90f, bearingAccuracyDegrees = null)!!
+        assertEquals("a phone that gives no bearing accuracy keeps the bearing", 90f, unknown.headingDegrees!!, 0.001f)
+    }
+
+    @Test
     fun userLocation_showsHeadingOnlyWithBearingAndDrivingSpeed() {
         val base = UserLocation(coordinate = GeoPoint(48.8584, 2.2945))
 

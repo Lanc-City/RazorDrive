@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Side profile of a stopped car; the window cutout lets the pin color show through. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M3.2,13.4l1.5,-3.8C5.1,8.7 5.9,8.2 6.8,8.2h8.4c0.9,0 1.7,0.5 2.1,1.2l1.6,3.8h0.7c0.7,0 1.2,0.5 1.2,1.2v2.1c0,0.7 -0.5,1.2 -1.2,1.2h-1v0.8c0,0.8 -0.6,1.4 -1.4,1.4h-1.1c-0.8,0 -1.4,-0.6 -1.4,-1.4v-0.8H8.3v0.8c0,0.8 -0.6,1.4 -1.4,1.4H5.8c-0.8,0 -1.4,-0.6 -1.4,-1.4v-0.8h-1c-0.7,0 -1.2,-0.5 -1.2,-1.2v-2.1c0,-0.7 0.5,-1.2 1.2,-1.2zM6.7,10.5L5.6,13.1h12.7l-1.3,-2.6H6.7z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M6.4,16.35a1.45,1.45 0 1,0 0,2.9a1.45,1.45 0 1,0 0,-2.9zM17.6,16.35a1.45,1.45 0 1,0 0,2.9a1.45,1.45 0 1,0 0,-2.9z" />
+    <!-- Road line under the car marks the shoulder. -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.3"
+        android:strokeLineCap="round"
+        android:pathData="M2.8,21.8h18.4" />
+</vector>

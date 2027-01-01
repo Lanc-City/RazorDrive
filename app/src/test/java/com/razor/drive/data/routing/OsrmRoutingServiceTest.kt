@@ -180,6 +180,49 @@ class OsrmRoutingServiceTest {
         }
     }
 
+    @Test
+    fun routeRequest_serverErrorWithHeading_doesNotRetryReducedUrls() = runTest {
+        val requested = mutableListOf<okhttp3.HttpUrl>()
+        val service = service(
+            interceptor = { chain ->
+                requested += chain.request().url
+                jsonResponse(chain.request(), 503, "")
+            },
+        )
+
+        try {
+            service.drivingRoutes(origin = origin, destination = destination, originHeadingDegrees = 90f)
+            fail("expected an IOException for HTTP 503")
+        } catch (expected: IOException) {
+            assertTrue(expected.message!!.contains("503"))
+        }
+        assertEquals("a busy server must not be asked again for every reduced URL", 1, requested.size)
+    }
+
+    @Test
+    fun routeRequest_networkError_doesNotRetryReducedUrls() = runTest {
+        val requested = mutableListOf<okhttp3.HttpUrl>()
+        val service = service(
+            interceptor = { chain ->
+                requested += chain.request().url
+                throw IOException("connect timed out")
+            },
+        )
+
+        try {
+            service.drivingRoutes(
+                origin = origin,
+                destination = destination,
+                originHeadingDegrees = 90f,
+                preferences = RoutePreferences(avoidTolls = true),
+            )
+            fail("expected the network error to be reported")
+        } catch (expected: IOException) {
+            assertTrue(expected.message!!.contains("connect timed out"))
+        }
+        assertEquals("a network error must not be repeated on every reduced URL", 1, requested.size)
+    }
+
     private fun TestScope.service(interceptor: (okhttp3.Interceptor.Chain) -> Response): OsrmRoutingService {
         val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
         val dispatcher = StandardTestDispatcher(testScheduler)

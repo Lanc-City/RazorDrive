@@ -26,6 +26,18 @@ enum class RoadAlertCategory {
     TRAFFIC_JAM,
 }
 
+/** Specific detail of a road report, when the source gives a recognizable subtype. */
+enum class RoadAlertSubtype {
+    /** No more specific detail than the report category. */
+    NONE,
+
+    /** A stopped car on the shoulder or in a travel lane. */
+    CAR_STOPPED,
+
+    /** A police report with a mobile speed camera, such as Waze `POLICE_WITH_MOBILE_CAMERA`. */
+    POLICE_WITH_MOBILE_CAMERA,
+}
+
 /** One live road report shown on the map. */
 data class RoadAlert(
     val id: String,
@@ -41,6 +53,10 @@ data class RoadAlert(
     val reportedAtMillis: Long? = null,
     /** Thumbs-up votes on the report, or 0 when the source gives none. */
     val thumbsUpCount: Int = 0,
+    /** More specific detail such as a stopped car or mobile police camera, used for the marker and card. */
+    val subtype: RoadAlertSubtype = RoadAlertSubtype.NONE,
+    /** Closed stretch of a road closure in travel order, or empty for a point report. */
+    val points: List<GeoPoint> = emptyList(),
 )
 
 /** One traffic jam line with a level from 0 (light) to 5 (stopped). */

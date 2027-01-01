@@ -70,6 +70,103 @@ class OffRouteDetectorTest {
     }
 
     @Test
+    fun offRouteDistanceFor_staysAt50FeetForGoodFixesAndWidensWithAccuracy() {
+        assertEquals(thresholdMeters, tuning.offRouteDistanceMetersFor(5f), 1e-9)
+        assertEquals(thresholdMeters, tuning.offRouteDistanceMetersFor(15f), 1e-9)
+        assertEquals(30.0, tuning.offRouteDistanceMetersFor(30f), 1e-9)
+    }
+
+    @Test
+    fun fixInsideItsAccuracyRadius_neverConfirmsOffRoute() {
+        val detector = OffRouteDetector()
+
+        // Moving with a 30 m accuracy radius: a 20 m offset from the line is inside the error.
+        repeat(5) { attempt ->
+            assertFalse(
+                "fix $attempt off the line by less than its accuracy must stay on route",
+                detector.onFix(
+                    distanceFromRouteMeters = 20.0,
+                    headingDegrees = 0f,
+                    routeHeadingDegrees = 0.0,
+                    speedMph = 20f,
+                    accuracyMeters = 30f,
+                ),
+            )
+        }
+        assertFalse(detector.isOffRoute)
+    }
+
+    @Test
+    fun fixBeyondItsAccuracyRadius_stillConfirmsAfterTwoFixes() {
+        val detector = OffRouteDetector()
+
+        // 35 m from the line with a 30 m accuracy radius: just outside its own error circle.
+        assertFalse(
+            detector.onFix(
+                distanceFromRouteMeters = 35.0,
+                headingDegrees = 0f,
+                routeHeadingDegrees = 0.0,
+                speedMph = 20f,
+                accuracyMeters = 30f,
+            ),
+        )
+        assertTrue(
+            "two fixes outside the error circle confirm off-route",
+            detector.onFix(
+                distanceFromRouteMeters = 35.0,
+                headingDegrees = 0f,
+                routeHeadingDegrees = 0.0,
+                speedMph = 20f,
+                accuracyMeters = 30f,
+            ),
+        )
+        assertTrue(detector.isOffRoute)
+    }
+
+    @Test
+    fun distanceRule_whileSlowerThanMinSpeed_neverConfirms() {
+        val detector = OffRouteDetector()
+
+        // 40 m beside the line with a sharp accuracy reading, but at 4 mph or less: the car is
+        // parked or crawling (pulling out, waiting at a light), not driving off the route.
+        repeat(5) { attempt ->
+            assertFalse(
+                "fix $attempt slower than 5 mph must not confirm off-route",
+                detector.onFix(
+                    distanceFromRouteMeters = 40.0,
+                    headingDegrees = 0f,
+                    routeHeadingDegrees = 0.0,
+                    speedMph = 4f,
+                    accuracyMeters = 5f,
+                ),
+            )
+        }
+        assertFalse(detector.isOffRoute)
+
+        // Once the car moves at 5 mph or more, the same fixes confirm after two in a row.
+        assertFalse(
+            detector.onFix(
+                distanceFromRouteMeters = 40.0,
+                headingDegrees = 0f,
+                routeHeadingDegrees = 0.0,
+                speedMph = 5f,
+                accuracyMeters = 5f,
+            ),
+        )
+        assertTrue(
+            "two moving fixes past the threshold confirm off-route",
+            detector.onFix(
+                distanceFromRouteMeters = 40.0,
+                headingDegrees = 0f,
+                routeHeadingDegrees = 0.0,
+                speedMph = 5f,
+                accuracyMeters = 5f,
+            ),
+        )
+        assertTrue(detector.isOffRoute)
+    }
+
+    @Test
     fun stricterConfirmFixes_needsTwoFixesWhenHeadingStaysAligned() {
         val detector = OffRouteDetector(OffRouteTuning(confirmFixes = 2))
 

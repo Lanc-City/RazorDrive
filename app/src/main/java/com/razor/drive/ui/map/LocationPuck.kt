@@ -19,10 +19,14 @@ data class LocationPuckPalette(
  * @property palette Colors that follow the active theme.
  * @property forceHeading True during active guidance: the heading arrow stays visible from the
  *   route direction even at low glide speed, so it does not blink off at stops or every fix.
+ * @property isActiveRoute True during active-route navigation: draws the larger route puck with
+ *   a crisp directional arrow and thin outer ring. Free driving and stationary free-drive markers
+ *   keep the existing small dot and heading beam.
  */
 @Immutable
 data class LocationPuckState(
     val location: UserLocation,
     val palette: LocationPuckPalette,
     val forceHeading: Boolean = false,
+    val isActiveRoute: Boolean = false,
 )

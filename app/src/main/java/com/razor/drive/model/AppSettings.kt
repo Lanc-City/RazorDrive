@@ -30,6 +30,8 @@ data class AppSettings(
     val alertPolice: Boolean = true,
     val alertCrashes: Boolean = true,
     val alertHazards: Boolean = true,
+    /** Stopped cars and cars on the shoulder. Also needs [alertHazards] on. */
+    val alertStoppedCars: Boolean = true,
     val alertRoadworks: Boolean = true,
     val alertClosures: Boolean = true,
     /** Slow and stopped traffic, drawn as jam lines. */
@@ -57,6 +59,11 @@ data class AppSettings(
             RoadAlertCategory.CLOSURE -> alertClosures
             RoadAlertCategory.TRAFFIC_JAM -> alertTrafficJams
         }
+
+    /** True when [alert] may be drawn with the current switches. Stopped cars also need [alertStoppedCars]. */
+    fun isAlertVisible(alert: RoadAlert): Boolean =
+        isAlertCategoryVisible(alert.category) &&
+            (alert.subtype != RoadAlertSubtype.CAR_STOPPED || alertStoppedCars)
 
     /** Report categories that may be drawn now. Empty when the master switch is off. */
     val visibleAlertCategories: Set<RoadAlertCategory>

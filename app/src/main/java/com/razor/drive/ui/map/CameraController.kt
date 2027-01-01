@@ -26,6 +26,8 @@ import kotlin.math.roundToInt
  * view stays close and never pulls back to an overview.
  * @property drivingZoomSpeedMph Speed at which the driving zoom reaches [drivingZoomFast]. Higher
  * speeds keep [drivingZoomFast], so the zoom-out is capped.
+ * @property navigationZoomBoost Extra zoom levels added during active navigation, on top of the
+ * driving zoom, so the active route and puck stay slightly closer. Must be between 0.5 and 1.0.
  * @property drivingAnchorFraction Height of the puck's resting place in the driving view, as a
  * fraction of the map height from the top. 0.5 is the middle; 0.72 places the puck low in the
  * viewport, above the trip bar and bottom sheet, with the road ahead filling the upper and middle
@@ -47,13 +49,14 @@ data class CameraTuning(
         tilt = 0.0,
         bearing = 0.0,
     ),
-    val drivingTilt: Double = 55.0,
-    val drivingZoomSlow: Double = 18.2,
-    val drivingZoomFast: Double = 17.0,
-    val drivingZoomSpeedMph: Float = 65f,
-    val drivingAnchorFraction: Double = 0.72,
-    val drivingLateralAnchorFraction: Double = 0.46,
-    val autoTiltMinZoom: Double = 16.5,
+    val drivingTilt: Double = PhoneNavCameraConfig.DRIVING_TILT_DEGREES,
+    val drivingZoomSlow: Double = PhoneNavCameraConfig.DRIVING_ZOOM_SLOW,
+    val drivingZoomFast: Double = PhoneNavCameraConfig.DRIVING_ZOOM_FAST,
+    val drivingZoomSpeedMph: Float = PhoneNavCameraConfig.DRIVING_ZOOM_SPEED_MPH,
+    val navigationZoomBoost: Double = PhoneNavCameraConfig.NAVIGATION_ZOOM_BOOST,
+    val drivingAnchorFraction: Double = PhoneNavCameraConfig.DRIVING_ANCHOR_FRACTION,
+    val drivingLateralAnchorFraction: Double = PhoneNavCameraConfig.DRIVING_LATERAL_ANCHOR_FRACTION,
+    val autoTiltMinZoom: Double = PhoneNavCameraConfig.AUTO_TILT_MIN_ZOOM,
     val followTimeConstantSeconds: Double = 0.30,
     val transitionTimeConstantSeconds: Double = 0.55,
 ) {
@@ -69,6 +72,9 @@ data class CameraTuning(
             "drivingZoomFast must stay at least $MIN_DRIVING_ZOOM so highway driving stays close"
         }
         require(drivingZoomSpeedMph > 0f) { "drivingZoomSpeedMph must be positive" }
+        require(navigationZoomBoost in 0.5..1.0) {
+            "navigationZoomBoost must be between 0.5 and 1.0 zoom levels"
+        }
         require(drivingAnchorFraction in 0.5..0.85) {
             "drivingAnchorFraction must keep the puck in the lower half of the map"
         }
@@ -93,9 +99,12 @@ data class CameraTuning(
         return zoom.coerceAtLeast(maxOf(drivingZoomFast, MIN_DRIVING_ZOOM))
     }
 
+    /** Zoom for active navigation at [speedMph]: closer by [navigationZoomBoost] than free driving. */
+    fun navigationZoomFor(speedMph: Float): Double = drivingZoomFor(speedMph) + navigationZoomBoost
+
     companion object {
         /** Widest zoom the driving view may use, even on a highway. Below this the view is an overview. */
-        const val MIN_DRIVING_ZOOM = 16.5
+        const val MIN_DRIVING_ZOOM = PhoneNavCameraConfig.MIN_DRIVING_ZOOM
     }
 }
 
@@ -205,8 +214,12 @@ class CameraController(val tuning: CameraTuning = CameraTuning()) {
             }
         }
 
-    private fun drivingZoomFor(speedMph: Float): Double =
-        if (autoZoom) tuning.drivingZoomFor(speedMph) else tuning.drivingZoomSlow
+    private fun drivingZoomFor(speedMph: Float): Double = when {
+        autoZoom && driveState.isNavigating -> tuning.navigationZoomFor(speedMph)
+        autoZoom -> tuning.drivingZoomFor(speedMph)
+        driveState.isNavigating -> tuning.drivingZoomSlow + tuning.navigationZoomBoost
+        else -> tuning.drivingZoomSlow
+    }
 
     private fun drivingTilt(zoom: Double): Double = when (viewMode) {
         MapViewMode.THREE_D -> tuning.drivingTilt
@@ -300,6 +313,17 @@ class CameraController(val tuning: CameraTuning = CameraTuning()) {
         if (mode == CameraMode.BROWSING) {
             browsingZoom = pose.zoom
         }
+    }
+
+    /**
+     * Stops following and moves to a free camera [pose], keeping its tilt and bearing as given.
+     * Used when the driver taps a map cluster to zoom in, until [recenter] or driving starts.
+     */
+    fun browseTo(pose: CameraPose) {
+        isFollowing = false
+        isOverview = false
+        freePose = pose
+        transitionId++
     }
 
     /**

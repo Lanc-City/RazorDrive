@@ -3,6 +3,7 @@ package com.razor.drive.data.alerts
 import com.razor.drive.model.AlertFeed
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
+import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.model.TrafficJam
 import java.util.Locale
 import org.json.JSONArray
@@ -17,9 +18,10 @@ object WazeFeedParser {
         if (!trimmed.startsWith("{")) return AlertFeed.EMPTY
         return try {
             val root = JSONObject(trimmed)
+            val parsedJams = parseJams(root)
             AlertFeed(
-                alerts = parseAlerts(root),
-                jams = parseJams(root),
+                alerts = (parseAlerts(root) + parsedJams.closures).distinctBy { it.id },
+                jams = parsedJams.jams,
             )
         } catch (_: Exception) {
             AlertFeed.EMPTY
@@ -31,10 +33,14 @@ object WazeFeedParser {
         val alerts = ArrayList<RoadAlert>(array.length())
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
-            val location = parseLocation(item) ?: continue
             val type = item.optText("type")
             val subtype = item.optText("subtype")
-            val category = WazeAlertRules.categoryFor(type, subtype) ?: continue
+            val category = WazeAlertRules.categoryFor(type, subtype, item.optClosureFlag()) ?: continue
+            // A closure report can carry only the closed stretch. Use its first point as the pin.
+            val linePoints = if (category == RoadAlertCategory.CLOSURE) parseJamPoints(item) else null
+            val location = parseLocation(item) ?: linePoints?.firstOrNull() ?: continue
+            val alertSubtype = WazeAlertRules.subtypeFor(type, subtype)
+            val closurePoints = linePoints.orEmpty()
             val uuid = item.optText("uuid").ifEmpty { item.optText("id") }
             val id = uuid.ifEmpty {
                 "waze-${type.lowercase(Locale.US)}-${location.latitude}-${location.longitude}"
@@ -56,32 +62,124 @@ object WazeFeedParser {
                 reporter = reporter.ifEmpty { null },
                 reportedAtMillis = item.optLongOrNull("pubMillis"),
                 thumbsUpCount = (item.optDoubleOrNull("nThumbsUp")?.toInt() ?: 0).coerceAtLeast(0),
+                subtype = alertSubtype,
+                points = closurePoints,
             )
         }
         return alerts.distinctBy { it.id }
     }
 
-    private fun parseJams(root: JSONObject): List<TrafficJam> {
-        val array = root.optJSONArray("jams") ?: return emptyList()
+    private data class ParsedJams(
+        val jams: List<TrafficJam>,
+        val closures: List<RoadAlert>,
+    )
+
+    private fun parseJams(root: JSONObject): ParsedJams {
+        val array = root.optJSONArray("jams") ?: return ParsedJams(emptyList(), emptyList())
         val jams = ArrayList<TrafficJam>(array.length())
+        val closures = ArrayList<RoadAlert>()
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
-            val points = parseJamPoints(item) ?: continue
+            val points = parseJamPoints(item)
+            val type = item.optText("type")
+            val subtype = item.optText("subtype")
+            if (isClosureJam(item, type, subtype)) {
+                // Waze sends some road closures in the jam list, often with the closure in
+                // causeAlert and the closed stretch in line. Keep it as a closure alert with its
+                // polyline so it gets the closure pins, bar, icon, and switch instead of a jam line.
+                val cause = item.optJSONObject("causeAlert")
+                val location = points?.firstOrNull() ?: parseLocation(item) ?: continue
+                val uuid = item.optText("uuid")
+                    .ifEmpty { item.optText("id") }
+                    .ifEmpty { cause?.optText("uuid").orEmpty() }
+                    .ifEmpty { cause?.optText("id").orEmpty() }
+                val id = uuid.ifEmpty {
+                    "waze-closure-$index-${location.latitude}-${location.longitude}"
+                }
+                val roadName = item.optText("street")
+                    .ifEmpty { cause?.optText("street").orEmpty() }
+                    .ifEmpty { item.optText("city") }
+                    .ifEmpty { cause?.optText("city").orEmpty() }
+                    .ifEmpty { null }
+                val description = item.optText("reportDescription")
+                    .ifEmpty { item.optText("description") }
+                    .ifEmpty { cause?.optText("reportDescription").orEmpty() }
+                    .ifEmpty { cause?.optText("description").orEmpty() }
+                    .ifEmpty { null }
+                val reporter = item.optText("reportedBy")
+                    .ifEmpty { item.optText("reportBy") }
+                    .ifEmpty { cause?.optText("reportedBy").orEmpty() }
+                    .ifEmpty { cause?.optText("reportBy").orEmpty() }
+                    .ifEmpty { null }
+                val reportedAtMillis = item.optLongOrNull("pubMillis")
+                    ?: cause?.optLongOrNull("pubMillis")
+                val thumbsUp = item.optDoubleOrNull("nThumbsUp")
+                    ?: cause?.optDoubleOrNull("nThumbsUp")
+                closures += RoadAlert(
+                    id = id,
+                    category = RoadAlertCategory.CLOSURE,
+                    location = location,
+                    roadName = roadName,
+                    description = description,
+                    reporter = reporter,
+                    reportedAtMillis = reportedAtMillis,
+                    thumbsUpCount = (thumbsUp?.toInt() ?: 0).coerceAtLeast(0),
+                    points = points.orEmpty(),
+                )
+                continue
+            }
+            val jamPoints = points ?: continue
+            val first = jamPoints.first()
+            val uuid = item.optText("uuid").ifEmpty { item.optText("id") }
+            val street = item.optText("street").ifEmpty { null }
+            val reportedAtMillis = item.optLongOrNull("pubMillis")
             val level = (
                 item.optDoubleOrNull("level") ?: item.optDoubleOrNull("severity") ?: 0.0
             ).toInt().coerceIn(0, 5)
-            val uuid = item.optText("uuid").ifEmpty { item.optText("id") }
-            val first = points.first()
             val id = uuid.ifEmpty { "waze-jam-$index-${first.latitude}-${first.longitude}" }
             jams += TrafficJam(
                 id = id,
                 level = level,
-                points = points,
-                street = item.optText("street").ifEmpty { null },
-                reportedAtMillis = item.optLongOrNull("pubMillis"),
+                points = jamPoints,
+                street = street,
+                reportedAtMillis = reportedAtMillis,
             )
         }
-        return jams.distinctBy { it.id }
+        return ParsedJams(
+            jams = jams.distinctBy { it.id },
+            closures = closures.distinctBy { it.id },
+        )
+    }
+
+    /**
+     * True when a jam record is a road closure. Waze may put the closure type or flag on the jam
+     * itself, in a nested `causeAlert`, in `causeType`, or mark the jam with `blockingAlertUuid`.
+     */
+    private fun isClosureJam(item: JSONObject, type: String, subtype: String): Boolean {
+        if (WazeAlertRules.isRoadClosure(type, subtype, item.optClosureFlag())) return true
+        val cause = item.optJSONObject("causeAlert")
+        if (cause != null) {
+            val causeSubtype = cause.optText("subtype").ifEmpty { cause.optText("subType") }
+            return WazeAlertRules.isRoadClosure(cause.optText("type"), causeSubtype, cause.optClosureFlag())
+        }
+        val causeType = item.optText("causeType")
+        val causeSubtype = item.optText("causeSubtype").ifEmpty { item.optText("causeSubType") }
+        if (causeType.isNotEmpty() || causeSubtype.isNotEmpty()) {
+            return WazeAlertRules.isRoadClosure(causeType, causeSubtype)
+        }
+        return item.optText("blockingAlertUuid").isNotEmpty()
+    }
+
+    /** True when an alert or jam object carries an explicit closure flag. */
+    private fun JSONObject.optClosureFlag(): Boolean = CLOSURE_FLAG_KEYS.any { key ->
+        if (!has(key) || isNull(key)) return@any false
+        when (val value = opt(key)) {
+            is Boolean -> value
+            is Number -> value.toDouble() != 0.0
+            is JSONObject -> true
+            is String -> value.trim().uppercase(Locale.US) in TRUE_FLAG_VALUES
+            else -> false
+        }
     }
 
     /**
@@ -159,4 +257,18 @@ object WazeFeedParser {
         optDoubleOrNull(key)?.toLong()?.takeIf { it > 0L }
 
     private val JAM_PATH_KEYS = listOf("line", "polyline", "path", "points")
+    private val CLOSURE_FLAG_KEYS = listOf(
+        "roadClosure",
+        "road_closed",
+        "roadClosed",
+        "isRoadClosure",
+        "isRoadClosed",
+        "isClosure",
+        "closure",
+        "closed",
+        "isClosed",
+        "blocked",
+        "isBlocked",
+    )
+    private val TRUE_FLAG_VALUES = setOf("TRUE", "T", "1", "YES", "Y", "CLOSURE", "CLOSED", "ROAD_CLOSED", "BLOCKED")
 }

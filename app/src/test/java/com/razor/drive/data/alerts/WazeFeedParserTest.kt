@@ -2,6 +2,7 @@ package com.razor.drive.data.alerts
 
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.RoadAlertSubtype
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -54,6 +55,148 @@ class WazeFeedParserTest {
         assertEquals(RoadAlertCategory.CLOSURE, alerts[5].category)
         assertEquals(RoadAlertCategory.SPEED_CAMERA, alerts[6].category)
         assertEquals(RoadAlertCategory.SPEED_CAMERA, alerts[7].category)
+    }
+
+    @Test
+    fun parse_mapsClosureTypesFlagsAndClosureJamsToClosureAlerts() {
+        val json = """
+            {"alerts":[
+              {"uuid":"c1","type":"ROAD_CLOSED","subtype":"ROAD_CLOSED_CONSTRUCTION","street":"W College Ave","location":{"x":-76.73,"y":39.96},"line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]},
+              {"uuid":"c2","type":"ROAD_CLOSED","subtype":"ROAD_CLOSED_FUTURE_REASON","street":"W College Ave","location":{"x":-76.73,"y":39.96}},
+              {"uuid":"c3","type":"SOMETHING_NEW","roadClosure":true,"street":"W College Ave","location":{"x":-76.73,"y":39.96}},
+              {"uuid":"j1","type":"JAM","subtype":"JAM_HEAVY_TRAFFIC","location":{"x":-76.73,"y":39.96}}
+            ],"jams":[
+              {"uuid":"closed-jam","type":"ROAD_CLOSED","subtype":"ROAD_CLOSED_EVENT","street":"W College Ave","level":5,"line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]},
+              {"uuid":"flagged-jam","type":"JAM","isClosed":"true","street":"W College Ave","level":5,"line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]},
+              {"uuid":"normal-jam","type":"JAM","subtype":"JAM_HEAVY_TRAFFIC","street":"Market Street","level":3,"line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]},
+              {"uuid":"future-jam","type":"JAM","subtype":"JAM_FUTURE_LEVEL","street":"Market Street","level":2,"line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]}
+            ]}
+        """.trimIndent()
+
+        val feed = WazeFeedParser.parse(json)
+
+        assertEquals(
+            "closure reports and closure-flagged jams become closure alerts",
+            listOf("c1", "c2", "c3", "closed-jam", "flagged-jam"),
+            feed.alerts.map { it.id },
+        )
+        assertTrue(feed.alerts.all { it.category == RoadAlertCategory.CLOSURE })
+        assertTrue("closures must not remain in the jam line list", feed.jams.none { it.id in setOf("closed-jam", "flagged-jam") })
+
+        val closedJam = feed.alerts.first { it.id == "closed-jam" }
+        assertEquals("W College Ave", closedJam.roadName)
+        assertEquals(GeoPoint(39.96, -76.73), closedJam.location)
+        assertEquals(
+            "the closure keeps its closed stretch so the map can draw the closure bar",
+            listOf(GeoPoint(39.96, -76.73), GeoPoint(39.97, -76.72)),
+            closedJam.points,
+        )
+        assertEquals(
+            "a closure alert keeps its polyline too",
+            listOf(GeoPoint(39.96, -76.73), GeoPoint(39.97, -76.72)),
+            feed.alerts.first { it.id == "c1" }.points,
+        )
+
+        assertEquals(
+            "plain and unrecognized-subtype jam lines stay traffic jams",
+            listOf("normal-jam", "future-jam"),
+            feed.jams.map { it.id },
+        )
+        assertEquals(listOf(3, 2), feed.jams.map { it.level })
+    }
+
+    @Test
+    fun parse_mapsClosureJamsMarkedByCauseAlertAndCauseTypeToClosureAlertsWithLines() {
+        val json = """
+            {"jams":[
+              {"uuid":"cause-closure","street":"W College Ave","level":5,"line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}],"causeAlert":{"uuid":"cause-1","type":"ROAD_CLOSED","subtype":"ROAD_CLOSED_EVENT","street":"W College Ave","nThumbsUp":7,"pubMillis":1700000000000}},
+              {"uuid":"cause-type-closure","street":"W College Ave","level":5,"causeType":"ROAD_CLOSED","line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]},
+              {"uuid":"blocked-jam","street":"W College Ave","level":5,"blockingAlertUuid":"alert-1","line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]},
+              {"uuid":"police-jam","street":"W College Ave","level":3,"causeAlert":{"type":"POLICE"},"blockingAlertUuid":"alert-2","line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]},
+              {"uuid":"plain-jam","street":"Market Street","level":2,"line":[{"x":-76.73,"y":39.96},{"x":-76.72,"y":39.97}]}
+            ]}
+        """.trimIndent()
+
+        val feed = WazeFeedParser.parse(json)
+
+        assertEquals(
+            "closure jams marked by causeAlert, causeType, or a blocking alert become closures",
+            listOf("cause-closure", "cause-type-closure", "blocked-jam"),
+            feed.alerts.map { it.id },
+        )
+        assertTrue(feed.alerts.all { it.category == RoadAlertCategory.CLOSURE })
+        assertTrue("closure alerts keep the two-point line", feed.alerts.all { it.points.size == 2 })
+        val causeClosure = feed.alerts.first { it.id == "cause-closure" }
+        assertEquals("W College Ave", causeClosure.roadName)
+        assertEquals(7, causeClosure.thumbsUpCount)
+        assertEquals(1_700_000_000_000L, causeClosure.reportedAtMillis)
+        assertEquals(
+            "a jam caused by a non-closure alert stays a traffic jam",
+            listOf("police-jam", "plain-jam"),
+            feed.jams.map { it.id },
+        )
+    }
+
+    @Test
+    fun parse_closureAlertWithOnlyALineUsesItsFirstPointAndKeepsTheStretch() {
+        val json = """
+            {"alerts":[
+              {"uuid":"line-only-closure","type":"ROAD_CLOSED","subtype":"ROAD_CLOSED_EVENT","street":"W College Ave",
+               "line":[{"x":-76.7315,"y":39.9601},{"x":-76.7300,"y":39.9580}]}
+            ]}
+        """.trimIndent()
+
+        val feed = WazeFeedParser.parse(json)
+        val closure = feed.alerts.single()
+
+        assertEquals(RoadAlertCategory.CLOSURE, closure.category)
+        assertEquals(GeoPoint(latitude = 39.9601, longitude = -76.7315), closure.location)
+        assertEquals(2, closure.points.size)
+        assertTrue("a closure report must not become a jam line", feed.jams.isEmpty())
+    }
+
+    @Test
+    fun parse_mapsStoppedCarHazardSubtypesAndKeepsGenericHazardsGeneric() {
+        val json = """
+            {"alerts":[
+              {"uuid":"car-shoulder","type":"HAZARD","subtype":"HAZARD_ON_SHOULDER_CAR_STOPPED","street":"US-30 E","location":{"x":-76.73,"y":39.96}},
+              {"uuid":"car-road","type":"HAZARD","subtype":"HAZARD_ON_ROAD_CAR_STOPPED","location":{"x":-76.72,"y":39.97}},
+              {"uuid":"weather-car","type":"WEATHERHAZARD","subtype":"HAZARD_ON_SHOULDER_CAR_STOPPED","location":{"x":-76.71,"y":39.98}},
+              {"uuid":"generic","type":"HAZARD","subtype":"HAZARD_ON_ROAD_POT_HOLE","location":{"x":-76.70,"y":39.99}}
+            ]}
+        """.trimIndent()
+
+        val alerts = WazeFeedParser.parse(json).alerts
+
+        assertEquals(4, alerts.size)
+        assertTrue(alerts.all { it.category == RoadAlertCategory.HAZARD })
+        assertEquals(RoadAlertSubtype.CAR_STOPPED, alerts[0].subtype)
+        assertEquals("US-30 E", alerts[0].roadName)
+        assertEquals(RoadAlertSubtype.CAR_STOPPED, alerts[1].subtype)
+        assertEquals(RoadAlertSubtype.CAR_STOPPED, alerts[2].subtype)
+        assertEquals("generic hazards must keep the generic hazard subtype", RoadAlertSubtype.NONE, alerts[3].subtype)
+    }
+
+    @Test
+    fun parse_mapsMobilePoliceCameraSubtype() {
+        val json = """
+            {"alerts":[
+              {"uuid":"mobile-1","type":"POLICE","subtype":"POLICE_WITH_MOBILE_CAMERA","street":"Winands Rd","city":"Owings Mills","reportedBy":"anonymous","location":{"x":-76.73,"y":39.42}},
+              {"uuid":"police-1","type":"POLICE","subtype":"POLICE_HIDING","street":"Winands Rd","location":{"x":-76.73,"y":39.43}}
+            ]}
+        """.trimIndent()
+
+        val alerts = WazeFeedParser.parse(json).alerts
+
+        assertEquals(2, alerts.size)
+        val mobile = alerts[0]
+        assertEquals(RoadAlertCategory.SPEED_CAMERA, mobile.category)
+        assertEquals(RoadAlertSubtype.POLICE_WITH_MOBILE_CAMERA, mobile.subtype)
+        assertEquals("Winands Rd", mobile.roadName)
+        assertEquals("Owings Mills", mobile.context)
+        assertEquals("anonymous", mobile.reporter)
+        assertEquals(RoadAlertCategory.POLICE, alerts[1].category)
+        assertEquals("plain police reports keep no subtype", RoadAlertSubtype.NONE, alerts[1].subtype)
     }
 
     @Test

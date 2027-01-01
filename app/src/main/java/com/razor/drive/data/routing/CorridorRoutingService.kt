@@ -4,9 +4,12 @@ import com.razor.drive.model.DrivingRoute
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoutePreferences
 import com.razor.drive.model.TrafficCorridor
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -27,12 +30,23 @@ import kotlinx.coroutines.withTimeoutOrNull
  * When the corridor source is disabled, slow, rate-limited, fails, or returns no data, the
  * direct OSRM and Valhalla routes are merged the same way, so route calculation still works
  * with plain routing.
+ *
+ * Each turn source is bounded by [turnTimeoutMillis]. A slow or unreachable turn server then
+ * leaves the corridor route without steps, or the other turn source, instead of holding the
+ * whole request past its deadline. This matters most for automatic reroutes, where giving up on
+ * the whole request would leave the driver waiting for the next attempt.
+ *
+ * [drivingRouteUpdates] streams the result for callers that can show a route early: as soon as
+ * the corridor source answers, its routes are emitted without steps, and the merged list with
+ * the aligned turn steps follows when OSRM and Valhalla finish or time out. [drivingRoutes]
+ * returns only the final merged list.
  */
 class CorridorRoutingService(
     private val corridorSource: TrafficRouteSource,
     private val osrm: RoutingService,
     private val valhalla: RoutingService,
     private val corridorTimeoutMillis: Long = CORRIDOR_TIMEOUT_MILLIS,
+    private val turnTimeoutMillis: Long = TURN_TIMEOUT_MILLIS,
     private val corridorAllowed: suspend () -> Boolean = { true },
 ) : RoutingService {
 
@@ -41,7 +55,15 @@ class CorridorRoutingService(
         destination: GeoPoint,
         originHeadingDegrees: Float?,
         preferences: RoutePreferences,
-    ): List<DrivingRoute> = coroutineScope {
+    ): List<DrivingRoute> =
+        drivingRouteUpdates(origin, destination, originHeadingDegrees, preferences).last()
+
+    override fun drivingRouteUpdates(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        originHeadingDegrees: Float?,
+        preferences: RoutePreferences,
+    ): Flow<List<DrivingRoute>> = channelFlow {
         val corridorsDeferred = async {
             try {
                 if (!corridorAllowed()) return@async null
@@ -57,7 +79,11 @@ class CorridorRoutingService(
         }
         val osrmDeferred = async {
             try {
-                Result.success(osrm.drivingRoutes(origin, destination, originHeadingDegrees, preferences))
+                Result.success(
+                    withTimeoutOrNull(turnTimeoutMillis) {
+                        osrm.drivingRoutes(origin, destination, originHeadingDegrees, preferences)
+                    } ?: throw IOException("OSRM timed out after $turnTimeoutMillis ms"),
+                )
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -66,7 +92,11 @@ class CorridorRoutingService(
         }
         val valhallaDeferred = async {
             try {
-                Result.success(valhalla.drivingRoutes(origin, destination, originHeadingDegrees, preferences))
+                Result.success(
+                    withTimeoutOrNull(turnTimeoutMillis) {
+                        valhalla.drivingRoutes(origin, destination, originHeadingDegrees, preferences)
+                    } ?: throw IOException("Valhalla timed out after $turnTimeoutMillis ms"),
+                )
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -75,18 +105,33 @@ class CorridorRoutingService(
         }
 
         val corridors = corridorsDeferred.await().orEmpty()
+        var sent: List<DrivingRoute>? = null
+        if (corridors.isNotEmpty()) {
+            // The corridor line is usable without steps: send it now so the caller can show the
+            // route before the turn sources answer.
+            val corridorOnly = mergeCandidates(corridors, emptyList(), emptyList())
+            if (corridorOnly.isNotEmpty()) {
+                send(corridorOnly)
+                sent = corridorOnly
+            }
+        }
+
         val osrmOutcome = osrmDeferred.await()
         val valhallaOutcome = valhallaDeferred.await()
         val osrmRoutes = osrmOutcome.getOrNull().orEmpty()
         val valhallaRoutes = valhallaOutcome.getOrNull().orEmpty()
 
         val merged = mergeCandidates(corridors, osrmRoutes, valhallaRoutes)
-        if (merged.isNotEmpty()) return@coroutineScope merged
+        if (merged.isNotEmpty()) {
+            // Send the final list only when the turn sources added steps or options.
+            if (merged != sent) send(merged)
+            return@channelFlow
+        }
 
         val osrmError = osrmOutcome.exceptionOrNull()
         val valhallaError = valhallaOutcome.exceptionOrNull()
         if (osrmError != null && valhallaError != null) throw valhallaError
-        emptyList()
+        if (sent == null) send(emptyList())
     }
 
     /**
@@ -195,6 +240,14 @@ class CorridorRoutingService(
          * route payload), each with a 6 s timeout, so the whole call allows both to finish.
          */
         const val CORRIDOR_TIMEOUT_MILLIS = 12_500L
+
+        /**
+         * Maximum wait for one OSRM or Valhalla turn-by-turn request. Both run beside the corridor
+         * request, so the whole call finishes within the corridor wait. That leaves a wide margin
+         * under the 20 s automatic-reroute deadline, so a slow turn server cannot make the reroute
+         * give up and drop a usable corridor route.
+         */
+        const val TURN_TIMEOUT_MILLIS = 8_000L
 
         /** Fastest first; on a tie, a live corridor route comes before a raw turn-engine route. */
         val ROUTE_ORDER = compareBy<DrivingRoute>(

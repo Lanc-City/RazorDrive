@@ -3,6 +3,7 @@ package com.razor.drive.data.alerts
 import com.razor.drive.model.AlertBounds
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
+import com.razor.drive.model.RoadAlertCategory
 import com.razor.drive.model.TrafficJam
 import java.io.ByteArrayOutputStream
 import java.math.BigDecimal
@@ -136,12 +137,13 @@ internal data class RtSession(val id: Long, val secret: String)
 /** One error element sent by the Waze app servers. */
 internal data class RtError(val code: Int, val text: String)
 
-/** One live traffic road record from an `AddRoadInfo` line. */
+/** One live road record from an `AddRoadInfo` line. [roadClosed] marks a closure record. */
 internal data class RtTrafficInfo(
     val id: String,
     val level: Int,
     val speedMetersPerSecond: Double,
     val street: String?,
+    val roadClosed: Boolean = false,
 )
 
 /** The jam polyline from a `RoadInfoGeom` line. */
@@ -176,6 +178,7 @@ internal class RtTrafficStore {
         val level: Int? = null,
         val street: String? = null,
         val points: List<GeoPoint> = emptyList(),
+        val roadClosed: Boolean = false,
     )
 
     private val entries = ConcurrentHashMap<String, Entry>()
@@ -189,6 +192,7 @@ internal class RtTrafficStore {
                 level = info.level,
                 street = info.street ?: existing?.street,
                 points = existing?.points.orEmpty(),
+                roadClosed = info.roadClosed,
             )
         }
         batch.trafficGeometries.forEach { geometry ->
@@ -198,6 +202,7 @@ internal class RtTrafficStore {
                 level = existing?.level,
                 street = existing?.street,
                 points = geometry.points,
+                roadClosed = existing?.roadClosed ?: false,
             )
         }
     }
@@ -209,6 +214,7 @@ internal class RtTrafficStore {
     /** Jam lines with at least one point inside [bounds], ready for the map overlay. */
     fun jamsIn(bounds: AlertBounds): List<TrafficJam> =
         entries.values.mapNotNull { entry ->
+            if (entry.roadClosed) return@mapNotNull null
             val level = entry.level ?: return@mapNotNull null
             if (entry.points.size < 2) return@mapNotNull null
             if (entry.points.none { bounds.contains(it) }) return@mapNotNull null
@@ -218,6 +224,21 @@ internal class RtTrafficStore {
                 points = entry.points,
                 street = entry.street,
                 reportedAtMillis = null,
+            )
+        }
+
+    /** Closed-road records inside [bounds], ready for the closure alert overlay. */
+    fun closuresIn(bounds: AlertBounds): List<RoadAlert> =
+        entries.values.mapNotNull { entry ->
+            if (!entry.roadClosed) return@mapNotNull null
+            val first = entry.points.firstOrNull() ?: return@mapNotNull null
+            if (entry.points.none { bounds.contains(it) }) return@mapNotNull null
+            RoadAlert(
+                id = "rtclosure-${entry.id}",
+                category = RoadAlertCategory.CLOSURE,
+                location = first,
+                roadName = entry.street,
+                points = entry.points,
             )
         }
 }
@@ -304,6 +325,9 @@ internal object WazeRtMessages {
 
     /** `ThumbsUp` command that confirms the alert with the Waze app-server id [alertId]. */
     fun thumbsUpLine(alertId: Long): String = "ThumbsUp,$alertId"
+
+    /** `ReportRmAlert` command that tells Waze the alert with id [alertId] is not there. */
+    fun notThereLine(alertId: Long): String = "ReportRmAlert,$alertId"
 
     /** `MapDisplayed` command with the four corners, the center, and the map marker of [bounds]. */
     fun mapDisplayedLine(bounds: AlertBounds): String {
@@ -477,18 +501,22 @@ internal object WazeRtParser {
     /**
      * Parses an `AddRoadInfo,<id>,<speed x10 m/s>,<type>,...` line. Waze types 0 and 1 are light
      * traffic, 2 moderate, 3 heavy, and 4 stand-still; they map straight to jam levels 0 to 4.
+     * Type 5 is a closed or blocked road and becomes a closure, never a traffic jam line.
      */
     private fun parseTrafficInfo(command: String): RtTrafficInfo? {
         val parts = command.split(",")
         if (parts.size < 4) return null
         val id = parts[1].trim().takeIf { it.isNotEmpty() && it != "-1" } ?: return null
-        val type = parts[3].trim().toIntOrNull()?.takeIf { it in 0..5 } ?: return null
+        val typeCode = parts[3].trim().toIntOrNull() ?: return null
+        val roadClosed = WazeAlertRules.isRoadInfoClosure(typeCode)
+        if (!roadClosed && typeCode !in 0..4) return null
         val speedMetersPerSecond = (parts[2].trim().toDoubleOrNull() ?: 0.0) / 10.0
         return RtTrafficInfo(
             id = id,
-            level = type,
+            level = typeCode,
             speedMetersPerSecond = speedMetersPerSecond.coerceAtLeast(0.0),
             street = parts.getOrNull(5)?.trim()?.takeIf { it.isNotEmpty() },
+            roadClosed = roadClosed,
         )
     }
 
@@ -535,6 +563,7 @@ internal object WazeRtParser {
         val typeId = info.firstOrNull { it.number == FIELD_INFO_TYPE }?.value?.toInt() ?: 0
         val subtypeId = info.firstOrNull { it.number == FIELD_INFO_SUBTYPE }?.value?.toInt() ?: 0
         val category = WazeAlertRules.categoryForIds(typeId, subtypeId) ?: return null
+        val alertSubtype = WazeAlertRules.subtypeForIds(typeId, subtypeId)
         val position = info.firstOrNull { it.number == FIELD_INFO_POSITION }?.bytes?.let(ProtoReader::readFields) ?: return null
         // int32 coordinates arrive sign-extended in 64-bit varints; toInt() restores the sign.
         val longitudeRaw = position.firstOrNull { it.number == FIELD_POSITION_LONGITUDE }?.value ?: return null
@@ -565,6 +594,7 @@ internal object WazeRtParser {
             reporter = reporter,
             reportedAtMillis = if (publishedSeconds > 0L) publishedSeconds * MILLIS_PER_SECOND else null,
             thumbsUpCount = thumbsUpCount,
+            subtype = alertSubtype,
         )
         return ParsedAlert(alert = alert, numericId = numericId)
     }

@@ -77,6 +77,12 @@ class CameraControllerTest {
         assertTrue("city zoom stays in 18.0..18.5, was ${tuning.drivingZoomSlow}", tuning.drivingZoomSlow in 18.0..18.5)
         assertTrue("highway zoom stays in 16.8..17.2, was ${tuning.drivingZoomFast}", tuning.drivingZoomFast in 16.8..17.2)
         assertTrue(
+            "navigation zoom boost is 0.5..1.0 levels, was ${tuning.navigationZoomBoost}",
+            tuning.navigationZoomBoost in 0.5..1.0,
+        )
+        assertEquals("navigation city zoom is slightly closer", 18.9, tuning.navigationZoomFor(0f), 1e-9)
+        assertEquals("navigation highway zoom is slightly closer", 17.7, tuning.navigationZoomFor(65f), 1e-9)
+        assertTrue(
             "minimum driving zoom is about 16.5, was ${CameraTuning.MIN_DRIVING_ZOOM}",
             CameraTuning.MIN_DRIVING_ZOOM in 16.4..16.6,
         )
@@ -118,9 +124,42 @@ class CameraControllerTest {
         controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 20f, isNavigating = true))
 
         val pose = controller.desiredPose
-        assertEquals(18.2, pose.zoom, 1e-9)
+        assertEquals(18.9, pose.zoom, 1e-9)
         assertEquals(55.0, pose.tilt, 0.0)
         assertEquals(20.0, pose.bearing, 1e-9)
+    }
+
+    @Test
+    fun activeNavigation_zoomsCloserThanFreeDriveByTheTuningBoost() {
+        val tuning = CameraTuning()
+        val controller = newController()
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 90f))
+        val freeCity = controller.desiredPose.zoom
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 90f, isNavigating = true))
+        val navCity = controller.desiredPose.zoom
+        assertEquals("active navigation zooms in by the boost", freeCity + tuning.navigationZoomBoost, navCity, 1e-9)
+        assertTrue("boost is 0.5..1.0 zoom levels", navCity - freeCity in 0.5..1.0)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 40f, headingDegrees = 90f))
+        val freeAtSpeed = controller.desiredPose.zoom
+        controller.onDriveState(DriveState(fix = moved, speedMph = 40f, headingDegrees = 90f, isNavigating = true))
+        assertEquals(
+            "active navigation stays closer at speed too",
+            freeAtSpeed + tuning.navigationZoomBoost,
+            controller.desiredPose.zoom,
+            1e-9,
+        )
+    }
+
+    @Test
+    fun activeNavigation_withAutoZoomOff_staysCloserAtTheFixedZoom() {
+        val tuning = CameraTuning()
+        val controller = newController()
+        controller.setAutoZoom(false)
+        controller.onDriveState(DriveState(fix = moved, speedMph = 40f, headingDegrees = 90f, isNavigating = true))
+
+        assertEquals(tuning.drivingZoomSlow + tuning.navigationZoomBoost, controller.desiredPose.zoom, 1e-9)
     }
 
     @Test
@@ -226,7 +265,7 @@ class CameraControllerTest {
         assertEquals(moved, pose.target)
         assertEquals(55.0, pose.tilt, 0.0)
         assertEquals(90.0, pose.bearing, 0.0)
-        assertEquals(18.2, pose.zoom, 1e-9)
+        assertEquals(18.9, pose.zoom, 1e-9)
     }
 
     @Test
@@ -259,7 +298,7 @@ class CameraControllerTest {
         val pose = controller.desiredPose
         assertEquals(CameraMode.DRIVING, controller.mode)
         assertEquals(moved, pose.target)
-        assertEquals(18.2, pose.zoom, 0.0)
+        assertEquals(18.9, pose.zoom, 0.0)
         assertEquals(55.0, pose.tilt, 0.0)
         assertEquals(135.0, pose.bearing, 0.0)
     }
@@ -557,11 +596,11 @@ class CameraControllerTest {
         controller.onDriveState(DriveState(fix = moved, speedMph = 0f, headingDegrees = 120f, isNavigating = true))
         assertEquals("guidance stays flat", 0.0, controller.desiredPose.tilt, 0.0)
         assertEquals(120.0, controller.desiredPose.bearing, 1e-9)
-        assertEquals(18.2, controller.desiredPose.zoom, 1e-9)
+        assertEquals(18.9, controller.desiredPose.zoom, 1e-9)
 
         controller.onDriveState(DriveState(fix = moved, speedMph = 65f, headingDegrees = 120f, isNavigating = true))
         assertEquals(0.0, controller.desiredPose.tilt, 0.0)
-        assertEquals("guidance uses the highway zoom", 17.0, controller.desiredPose.zoom, 1e-9)
+        assertEquals("guidance uses the close highway zoom", 17.7, controller.desiredPose.zoom, 1e-9)
     }
 
     @Test
@@ -634,6 +673,25 @@ class CameraControllerTest {
     }
 
     @Test
+    fun browseTo_staysFreeAtClusterPoseUntilRecenter() {
+        val controller = newController()
+        controller.onDriveState(DriveState(fix = moved, speedMph = 30f, headingDegrees = 90f))
+        assertTrue(controller.isFollowing)
+
+        val clusterPose = CameraPose(target = elsewhere, zoom = 15.0, tilt = 55.0, bearing = 90.0)
+        controller.browseTo(clusterPose)
+        assertFalse("a cluster tap pauses following", controller.isFollowing)
+        assertEquals(clusterPose, controller.desiredPose)
+
+        controller.onDriveState(DriveState(fix = moved, speedMph = 30f, headingDegrees = 92f))
+        assertEquals("the cluster zoom stays free while driving", clusterPose, controller.desiredPose)
+
+        controller.recenter()
+        assertTrue(controller.isFollowing)
+        assertEquals(moved, controller.desiredPose.target)
+    }
+
+    @Test
     fun modeChange_appliesImmediatelyWithoutWaitingForANewFix() {
         val controller = newController()
         controller.setViewMode(MapViewMode.AUTO)
@@ -656,15 +714,20 @@ class CameraControllerTest {
                 controller.setViewMode(mode)
                 controller.setAutoZoom(true)
                 controller.onDriveState(fast)
-                assertEquals("$mode uses speed-based highway zoom", tuning.drivingZoomFor(65f), controller.desiredPose.zoom, 1e-9)
+                assertEquals("$mode uses speed-based highway zoom", tuning.navigationZoomFor(65f), controller.desiredPose.zoom, 1e-9)
 
                 controller.setAutoZoom(false)
-                assertEquals("$mode keeps the fixed close zoom when Auto zoom is off", tuning.drivingZoomSlow, controller.desiredPose.zoom, 1e-9)
+                assertEquals(
+                    "$mode keeps the fixed close navigation zoom when Auto zoom is off",
+                    tuning.drivingZoomSlow + tuning.navigationZoomBoost,
+                    controller.desiredPose.zoom,
+                    1e-9,
+                )
                 assertEquals("turning Auto zoom off does not change the view mode", mode, controller.viewMode)
 
                 controller.setAutoZoom(true)
                 controller.setViewMode(MapViewMode.TWO_D)
-                assertEquals("2D still uses speed-based zoom when Auto zoom is on", tuning.drivingZoomFor(65f), controller.desiredPose.zoom, 1e-9)
+                assertEquals("2D still uses speed-based navigation zoom when Auto zoom is on", tuning.navigationZoomFor(65f), controller.desiredPose.zoom, 1e-9)
                 assertEquals(0.0, controller.desiredPose.tilt, 0.0)
             }
         }

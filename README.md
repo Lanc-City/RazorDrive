@@ -8,6 +8,7 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 
 ### Map and free driving
 - Full-screen [MapLibre](https://maplibre.org/) map with live GPS position, speed, and heading.
+- Device fixes are checked before use: a fix that jumps farther than the device can have moved is dropped, a stale or very rough (>100 m) last known fix is skipped, a usable GPS fix replaces a network guess at once so the puck starts moving with the first real fix, and a bearing the phone rates as rough is ignored, so one bad fix cannot teleport the puck, skip route progress, or start a reroute for nothing.
 - Four bundled map styles: **Day**, **Dusk**, **Google**, and **Night**.
 - Optional 3D buildings.
 - Waze-style driving view: a 55° forward tilt, heading-up, close city zoom (18.2), and a capped highway zoom (17.0 at 65 mph and above).
@@ -31,7 +32,7 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 
 ### Driving routes and preview
 - An anonymous **Google** live route corridor gives the route line, live travel time, traffic samples, and road closure or restriction warnings. The request carries only the origin and destination coordinates, the driving travel mode, and options such as avoiding highways. It sends no account, profile, sign-in, or cookie data. While **Use without Google** is on, this corridor source is skipped.
-- Turn-by-turn steps and street names come from the public **OSRM** server first, with the public **Valhalla** server as fallback. Each maneuver is projected onto the corridor line and step lengths are measured along it, so turn callouts and off-route checks follow the route drawn on the map.
+- Turn-by-turn steps and street names come from the public **OSRM** server first, with the public **Valhalla** server as fallback. Each maneuver is projected onto the corridor line and step lengths are measured along it, so turn callouts and off-route checks follow the route drawn on the map. A left or right step that lands where the corridor runs straight is dropped, and a turn step that turns against the corridor takes the corridor's direction, so the banner never says "Turn left" on a line that goes straight or bends right.
 - When the Google corridor is rate-limited, slow, fails, returns no data, or does not match a turn route, routing falls back to direct OSRM, then direct Valhalla. If no turn-by-turn source is available, the live corridor is kept without steps.
 - Routes are requested only after **View routes** on the place details sheet. Up to three driving routes are drawn on the map.
 - Route preview shows the selected route's live travel time, distance, destination, main roads ("Via …"), an **Avoid** pill, and **Go now**.
@@ -45,12 +46,12 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 - Top instruction banner with maneuver icon, street instruction, and distance to the next maneuver.
 - Bottom trip bar with arrival time, time left, distance left, and **End**.
 - Off-route detection and automatic rerouting:
-  - A 50 ft distance rule acts as the fallback and needs two good fixes in a row past it, so one noisy fix with the heading still on the road does not freeze guidance.
+  - A 50 ft distance rule acts as the fallback and needs two good fixes in a row past it, so one noisy fix with the heading still on the road does not freeze guidance. It counts only fixes at 5 mph or more: a parked car or a car waiting at a light keeps its route line and banner even when its fix drifts or sits beside the line. The rule widens to the fix's own accuracy radius when that is larger, so a loose fix cannot mark the driver off-route while it is still within its own error of the line. The same limit decides whether a reroute reply fits the newest fix and whether a fix counts as back on the route; while the car moves slower than 5 mph, a reroute reply is shown as long as its line is within 50 m (or the fix's accuracy radius) of the fix, so a parked car with a biased fix is not left on "Rerouting…".
   - Fast checks confirm off-route on one good fix when the driver goes straight past a turn, or turns away while the distance to the route grows (heading divergence of 40° or more at 5 mph or more).
-  - Normal turns, lane offsets, U-turns near the turn zone, and coarse fixes above 100 m do not trigger a false off-route.
-  - While off-route, the banner says "Off route · Rerouting…", the puck follows real GPS fixes instead of snapping back to the old route line, and voice guidance pauses.
-  - Two good fixes in a row back on the current route line resume guidance and drop the pending reroute.
-  - A new route is requested at once from the latest position and heading, with an 8-second cooldown and a single reroute job. Ending navigation cancels it.
+  - Normal turns, lane offsets, U-turns near the turn zone, and coarse fixes above 100 m do not trigger a false off-route. Guidance ignores those coarse fixes too, so they cannot move route progress or seed a reroute.
+  - While off-route, the banner says "Off route · Rerouting…", the puck follows real GPS fixes instead of snapping back to the old route line, voice guidance pauses, and the old route's progress stays frozen where the driver left it.
+  - Two good fixes in a row back on the current route line resume guidance at the real position on the line and drop the pending reroute.
+  - A new route is requested at once from the latest good fix's position and heading. The reroute is streamed: as soon as the corridor route comes back, its line is drawn on the map and the "Rerouting…" banner clears, without waiting for OSRM or Valhalla. The turn steps, banner instruction, and any extra route options are added to the same route when the turn sources finish. The corridor waits up to 12.5 seconds, and OSRM and Valhalla up to 8 seconds each; OSRM retries a reduced URL only when the server rejects an option (HTTP 400), not on a network error. A slow turn server therefore leaves the shown corridor route without steps, or the other turn source, instead of leaving the screen on "Rerouting…" or letting the 20-second request deadline cancel the whole reroute. A slow request is abandoned after 20 seconds. Each route is checked against the newest good fix when it arrives: a route from an older fix whose line no longer sits under the car, whose next turn is already behind it, or that sends a moving car back the other way is held back instead of flashing on screen, and the same request keeps listening for a fitting option. After a request that returned routes, the next attempt starts from the next off-route fix after a 1-second pause; errors, timeouts, and empty replies wait out the 8-second cooldown. A single reroute job keeps requests from looping, and an off-route fix cancels a streamed route that was shown but is still waiting for its turn steps, so a new request starts at once from the current fix. Ending navigation cancels it.
   - Route progress never slips backwards on GPS noise, so the banner distance and maneuver step advance steadily.
   - During guidance the puck keeps its heading arrow from the route direction even at low speed, the camera stays in follow mode, and the viewport padding eases instead of jumping. Rotation, theme changes, and the Back button keep the active trip; only **End** (or choosing a new destination) leaves guidance.
 - Spoken guidance with Android TextToSpeech: the first instruction plays shortly after guidance starts, each maneuver is announced once as the driver approaches (about 450 m before a turn and 160 m before arrival), and speech ducks other audio with transient audio focus.
@@ -66,7 +67,8 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 - Report detail cards show the road or area, distance, age, note, and a thumbs-up count.
 - Anonymous **Thumbs up** button on Waze alert cards. The confirmation goes one way to Waze, and the count rises only after Waze accepts it. A failed send leaves the count unchanged. Each alert can be confirmed once.
 - Reports stay in memory for 45 minutes. The anonymous Waze session, cookies, and cached data are cleared when alerts are turned off or **Use without Google** is on.
-- Optional voice warnings or a chime near enabled Waze alerts and cameras, at 0.25 mi, 0.4 mi, or 0.5 mi. Traffic jam lines are never announced.
+- Optional voice warnings or a chime near enabled Waze alerts and cameras, with Near, Normal, or Early lead timing. The lead scales with speed between 100 m and 250 m. Traffic jam lines are never announced.
+- Alerts work in free driving and active-route navigation. They stay quiet while stationary, during a short start-up guard, and for at least 5 mph. Free driving requires a moving car and, when a bearing is valid, an alert roughly ahead (about ±35°). Navigation projects alerts onto the active route ahead and ignores crossing or parallel roads outside a 30 m corridor.
 
 ### DeFlock camera warnings
 - License plate readers mapped by **DeFlock** in OpenStreetMap, fetched through key-free Overpass mirrors.
@@ -83,7 +85,7 @@ RazorDrive is a clean-room Android navigation app with no account, no login, and
 - **Appearance:** system, light, or dark theme, plus dynamic color on Android 12 and later.
 - **Map:** map style, map view (3D, Auto, 2D), Auto zoom, 3D buildings, speed limit warning.
 - **Waze Alerts:** master switch plus one switch per report category.
-- **DeFlock Cameras:** camera switch, voice/chime switch, alert distance.
+- **DeFlock Cameras:** camera switch, voice/chime switch, alert timing.
 - **Search & Privacy:** **Use without Google** and search fallback switches with a live summary of the active search mode.
 - Settings and saved places persist locally in Jetpack DataStore.
 - No accounts, no API keys, no ads, and no analytics SDK.

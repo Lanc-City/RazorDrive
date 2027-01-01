@@ -14,15 +14,20 @@ import com.razor.drive.data.alerts.WazeRoadAlertRepository
 import com.razor.drive.data.MapStyleAssetSource
 import com.razor.drive.data.SettingsRepository
 import com.razor.drive.data.location.AndroidLocationSource
+import com.razor.drive.data.location.LocationSeedStore
 import com.razor.drive.data.location.LocationSource
+import com.razor.drive.data.location.SharedPreferencesLocationSeedStore
 import com.razor.drive.data.network.JsonHttpClient
 import com.razor.drive.data.places.DataStoreSavedPlacesRepository
 import com.razor.drive.data.places.GoogleWebSearchService
 import com.razor.drive.data.places.NominatimPlaceSearchService
+import com.razor.drive.data.places.NominatimRoadNameRepository
+import com.razor.drive.data.places.NominatimRoadNameSource
 import com.razor.drive.data.places.OsmPlaceDetailsRepository
 import com.razor.drive.data.places.PhotonPlaceSearchService
 import com.razor.drive.data.places.PlaceDetailsRepository
 import com.razor.drive.data.places.PlaceSearchRepository
+import com.razor.drive.data.places.RoadNameRepository
 import com.razor.drive.data.places.SavedPlacesRepository
 import com.razor.drive.data.roads.OverpassSpeedLimitRepository
 import com.razor.drive.data.roads.OverpassSpeedLimitSource
@@ -50,6 +55,8 @@ class AppContainer(context: Context) {
 
     val locationSource: LocationSource = AndroidLocationSource(appContext)
 
+    val locationSeedStore: LocationSeedStore = SharedPreferencesLocationSeedStore(appContext)
+
     val placeSearchRepository: PlaceSearchRepository = PlaceSearchRepository(
         google = GoogleWebSearchService(httpClient),
         photon = PhotonPlaceSearchService(httpClient),
@@ -57,6 +64,10 @@ class AppContainer(context: Context) {
     )
 
     val placeDetailsRepository: PlaceDetailsRepository = OsmPlaceDetailsRepository(httpClient)
+
+    val roadNameRepository: RoadNameRepository = NominatimRoadNameRepository(
+        source = NominatimRoadNameSource(httpClient),
+    )
 
     val routingService: RoutingService = CorridorRoutingService(
         corridorSource = GoogleTrafficRouteSource(httpClient),

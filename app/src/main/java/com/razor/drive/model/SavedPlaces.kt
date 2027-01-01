@@ -1,12 +1,16 @@
 package com.razor.drive.model
 
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import com.razor.drive.R
 
 /** Quick destination shortcuts kept in the bottom sheet. */
-enum class PlaceShortcut(@param:StringRes val labelRes: Int) {
-    HOME(R.string.shortcut_home),
-    WORK(R.string.shortcut_work),
+enum class PlaceShortcut(
+    @param:StringRes val labelRes: Int,
+    @param:DrawableRes val iconRes: Int,
+) {
+    HOME(R.string.shortcut_home, R.drawable.ic_shortcut_home),
+    WORK(R.string.shortcut_work, R.drawable.ic_shortcut_work),
 }
 
 /** Saved Home and Work places plus the most recent destinations, newest first. */

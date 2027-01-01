@@ -31,6 +31,8 @@ data class RouteOverlayPalette(
  *   position, so the start dot where the route was built is not drawn next to it.
  * @property showBadges True in the route preview to draw a duration and distance bubble on each
  *   route. False during navigation, where only the active route line is drawn.
+ * @property isNavigating True during active turn-by-turn navigation. The selected route line then
+ *   uses the wider, brighter navigation style; the route preview keeps a smaller selected line.
  * @property trimFromMeters During navigation, the distance along the selected route line that
  *   the driver has already covered, in meters, or null to draw the whole line. The map cuts the
  *   selected route line (and its traffic colors) at this distance. It comes from the same
@@ -39,6 +41,9 @@ data class RouteOverlayPalette(
  * @property showSelectedRoute False while the driver is off the route and a reroute is in
  *   progress: the old route line no longer leads where the driver is, so the map hides that line
  *   and its traffic colors until the new route arrives with its own trimmed line.
+ * @property showDestinationMarker True to draw the destination marker. In preview it always shows;
+ *   during active navigation the intentional open ring marker shows only on the final approach
+ *   while still on the route, so no stray open circle appears earlier or while rerouting.
  */
 @Immutable
 data class RouteOverlayState(
@@ -46,8 +51,10 @@ data class RouteOverlayState(
     val palette: RouteOverlayPalette,
     val showOrigin: Boolean = true,
     val showBadges: Boolean = true,
+    val isNavigating: Boolean = false,
     val trimFromMeters: Double? = null,
     val showSelectedRoute: Boolean = true,
+    val showDestinationMarker: Boolean = true,
 )
 
 /**

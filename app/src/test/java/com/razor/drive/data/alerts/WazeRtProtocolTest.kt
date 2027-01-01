@@ -3,6 +3,7 @@ package com.razor.drive.data.alerts
 import com.razor.drive.model.AlertBounds
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.RoadAlertSubtype
 import java.util.Base64
 import kotlin.math.roundToLong
 import org.junit.Assert.assertEquals
@@ -109,6 +110,47 @@ class WazeRtProtocolTest {
     }
 
     @Test
+    fun parse_mapsStoppedCarHazardSubtypeIds() {
+        val data = batch(
+            alertElement(numericId = 607, uuid = "car-shoulder", typeId = 6, subtypeId = 607, longitude = -76.73, latitude = 39.96),
+            alertElement(numericId = 608, uuid = "car-road", typeId = 6, subtypeId = 624, longitude = -76.72, latitude = 39.97),
+            alertElement(numericId = 609, uuid = "weather-car", typeId = 100, subtypeId = 624, longitude = -76.71, latitude = 39.98),
+            alertElement(numericId = 610, uuid = "generic", typeId = 6, subtypeId = 605, longitude = -76.70, latitude = 39.99),
+        )
+
+        val alerts = WazeRtParser.parse(data).alerts
+
+        assertEquals(4, alerts.size)
+        assertTrue(alerts.all { it.category == RoadAlertCategory.HAZARD })
+        assertEquals(listOf("car-shoulder", "car-road", "weather-car", "generic"), alerts.map { it.id })
+        assertEquals(
+            listOf(
+                RoadAlertSubtype.CAR_STOPPED,
+                RoadAlertSubtype.CAR_STOPPED,
+                RoadAlertSubtype.CAR_STOPPED,
+                RoadAlertSubtype.NONE,
+            ),
+            alerts.map { it.subtype },
+        )
+    }
+
+    @Test
+    fun parse_mapsMobilePoliceCameraSubtypeIds() {
+        val data = batch(
+            alertElement(numericId = 203, uuid = "mobile-camera", typeId = 2, subtypeId = 203, longitude = -76.73, latitude = 39.42),
+            alertElement(numericId = 202, uuid = "police-hiding", typeId = 2, subtypeId = 202, longitude = -76.73, latitude = 39.43),
+        )
+
+        val alerts = WazeRtParser.parse(data).alerts
+
+        assertEquals(listOf("mobile-camera", "police-hiding"), alerts.map { it.id })
+        assertEquals(RoadAlertCategory.SPEED_CAMERA, alerts[0].category)
+        assertEquals(RoadAlertSubtype.POLICE_WITH_MOBILE_CAMERA, alerts[0].subtype)
+        assertEquals(RoadAlertCategory.POLICE, alerts[1].category)
+        assertEquals("plain police reports keep no subtype", RoadAlertSubtype.NONE, alerts[1].subtype)
+    }
+
+    @Test
     fun parse_skipsInvalidCoordinatesUnknownTypesAndGarbage() {
         val data = batch(
             alertElement(typeId = 99, subtypeId = 0, longitude = -122.4, latitude = 37.77),
@@ -184,6 +226,51 @@ class WazeRtProtocolTest {
     }
 
     @Test
+    fun roadInfoClosureType5_becomesClosureAlertAndNeverAJamLine() {
+        val closureInfo = "AddRoadInfo,500,0,5,0,W College Ave,York,,Oak Ln,F,F,0,0,13,0,-1,T,-1,-1,-1,-1,F,0,64,971,,-1,1"
+        val data = batch(
+            command(closureInfo),
+            command("RoadInfoGeom,500,4,-73960150,40762115,5576,7640"),
+            command("AddRoadInfo,600,59,3,0,1st Ave,Manhattan,,E 79th St,F,F"),
+            command("RoadInfoGeom,600,4,-73960150,40762115,5576,7640"),
+        )
+
+        val batch = WazeRtParser.parse(data)
+
+        assertEquals(
+            listOf(
+                RtTrafficInfo("500", 5, 0.0, "W College Ave", roadClosed = true),
+                RtTrafficInfo("600", 3, 5.9, "1st Ave", roadClosed = false),
+            ),
+            batch.trafficInfos,
+        )
+
+        val store = RtTrafficStore()
+        val bounds = AlertBounds(north = 40.80, south = 40.70, west = -74.05, east = -73.90)
+        store.merge(batch)
+
+        val closure = store.closuresIn(bounds).single()
+        assertEquals("rtclosure-500", closure.id)
+        assertEquals(RoadAlertCategory.CLOSURE, closure.category)
+        assertEquals("W College Ave", closure.roadName)
+        assertEquals(GeoPoint(40.762115, -73.960150), closure.location)
+        assertEquals(
+            "the closure alert keeps its whole closed stretch for the closure bar",
+            listOf(GeoPoint(40.762115, -73.960150), GeoPoint(40.769755, -73.954574)),
+            closure.points,
+        )
+        assertTrue("a type 5 closure must not render as a jam line", store.jamsIn(bounds).none { it.id == "rtjam-500" })
+
+        val jam = store.jamsIn(bounds).single()
+        assertEquals("rtjam-600", jam.id)
+        assertEquals("a normal traffic record must not render as a closure", 1, store.closuresIn(bounds).size)
+
+        store.merge(WazeRtParser.parse(batch(command("RmRoadInfo,500"))))
+        assertTrue("removing the closure road info removes its closure pin", store.closuresIn(bounds).isEmpty())
+        assertEquals("removing a closure must not remove real jams", listOf("rtjam-600"), store.jamsIn(bounds).map { it.id })
+    }
+
+    @Test
     fun messages_encodeProtocolLines() {
         val device = RtDevice("Google", "Pixel 8", "15-SDK35", 1080, 2400)
         val helloLine = WazeRtMessages.clientHello(device, "install-1", GeoPoint(37.7749, -122.4194), 1_700_000_000_000L, "session-1")
@@ -211,6 +298,7 @@ class WazeRtProtocolTest {
     fun messages_encodeLocationAndMapDisplayedCommands() {
         assertEquals("Location,-122.4194,37.7749", WazeRtMessages.locationLine(GeoPoint(37.7749, -122.4194)))
         assertEquals("ThumbsUp,1745", WazeRtMessages.thumbsUpLine(1745L))
+        assertEquals("ReportRmAlert,1745", WazeRtMessages.notThereLine(1745L))
 
         val bounds = AlertBounds(north = 37.8, south = 37.7, west = -122.5, east = -122.4)
 

@@ -45,6 +45,12 @@ interface DriverReportSource {
      */
     suspend fun thumbsUp(alertId: String): Boolean = false
 
+    /**
+     * Tells Waze that the report [alertId] is not there. Returns true only when Waze accepts it.
+     * Reports without a Waze app-server id keep the default false result.
+     */
+    suspend fun notThere(alertId: String): Boolean = false
+
     /** Drops the anonymous session, cookies, and cached reports. */
     fun clear()
 }
@@ -154,7 +160,8 @@ class WazeDriverReports(
             }
             failures = 0
             AlertFeed(
-                alerts = reportCache.values.filter { bounds.contains(it.location) },
+                alerts = reportCache.values.filter { bounds.contains(it.location) } +
+                    trafficStore.closuresIn(bounds),
                 jams = trafficStore.jamsIn(bounds),
             )
         }
@@ -182,6 +189,40 @@ class WazeDriverReports(
                 false
             }
             if (startGeneration != generation) false else accepted
+        }
+    }
+
+    override suspend fun notThere(alertId: String): Boolean {
+        val numericId = alertNumericIds[alertId] ?: return false
+        return mutex.withLock {
+            val startGeneration = generation
+            val accepted = try {
+                try {
+                    command(WazeRtMessages.notThereLine(numericId))
+                } catch (_: SessionExpiredException) {
+                    // The anonymous session expired: log in again and retry once.
+                    session = null
+                    val center = lastCenter ?: throw SessionExpiredException("no center")
+                    if (account == null) throw SessionExpiredException("no account")
+                    login(center)
+                    command(WazeRtMessages.notThereLine(numericId))
+                }
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            }
+            if (startGeneration != generation) {
+                false
+            } else {
+                // Drop the accepted report at once, so the next poll cannot bring it back.
+                if (accepted) {
+                    reportCache.remove(alertId)
+                    alertNumericIds.remove(alertId)
+                }
+                accepted
+            }
         }
     }
 

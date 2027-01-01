@@ -1,11 +1,15 @@
 package com.razor.drive.ui.map
 
+import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import com.razor.drive.model.AlertFeed
 import com.razor.drive.model.GeoPoint
 import com.razor.drive.model.RoadAlert
 import com.razor.drive.model.RoadAlertCategory
+import com.razor.drive.model.RoadAlertSubtype
 import com.razor.drive.model.TrafficJam
 import com.razor.drive.model.distanceMiles
+import com.razor.drive.ui.search.formatMiles
 
 /**
  * A tap on a live report drawn on the map, read from the tapped map feature.
@@ -22,7 +26,9 @@ data class AlertTap(
 data class AlertDetails(
     val id: String,
     val category: RoadAlertCategory,
-    /** Pin location, or the first point of a jam line. */
+    /** More specific detail such as a stopped car or mobile police camera, or [RoadAlertSubtype.NONE]. */
+    val subtype: RoadAlertSubtype = RoadAlertSubtype.NONE,
+    /** Pin location, or the first point of a jam or closure line. */
     val location: GeoPoint,
     val roadName: String? = null,
     /** Optional cross-street, neighborhood, or landmark context from the source. */
@@ -35,8 +41,57 @@ data class AlertDetails(
     val thumbsUpCount: Int = 0,
     /** Jam level from 0 (light) to 5 (stopped), or null for pin reports. */
     val jamLevel: Int? = null,
-    /** Points along a jam line; empty for pin reports. */
+    /** Points along a jam or closure line; empty for point reports. */
     val jamPoints: List<GeoPoint> = emptyList(),
+)
+
+/** Content shown on the shared alert pop-up card, built from one [AlertDetails]. */
+data class AlertCardState(
+    val alertId: String,
+    val category: RoadAlertCategory,
+    val subtype: RoadAlertSubtype,
+    @param:StringRes val titleRes: Int,
+    @param:DrawableRes val iconRes: Int,
+    val badgeColor: Int,
+    val distanceText: String?,
+    val locationLine: String?,
+    val detailText: String?,
+    val attributionText: String?,
+    val thumbsUpCount: Int,
+    val thumbsUpActive: Boolean,
+    /** True only for road closures; every other alert type shows just the thumbs-up pill. */
+    val showNotThere: Boolean,
+)
+
+/** True when the alert card offers the Waze "Not there" button. Only road closures show it. */
+fun RoadAlertCategory.showsNotThereButton(): Boolean = this == RoadAlertCategory.CLOSURE
+
+/** True when this alert offers the "Not there" button on its card. */
+fun AlertDetails.showsNotThereButton(): Boolean = category.showsNotThereButton()
+
+/**
+ * Maps [details] to the shared card state: title, icon, distance, street and context line,
+ * optional description, report age with attribution, thumbs-up state, and whether the Not there
+ * button is shown.
+ */
+fun AlertDetails.toCardState(
+    userLocation: GeoPoint?,
+    nowMillis: Long,
+    thumbsUpActive: Boolean = false,
+): AlertCardState = AlertCardState(
+    alertId = id,
+    category = category,
+    subtype = subtype,
+    titleRes = alertDetailsTitleRes(this),
+    iconRes = alertPinIconRes(category, subtype),
+    badgeColor = alertBadgeColor(this),
+    distanceText = userLocation?.let { location -> formatMiles(distanceMilesFrom(location)) },
+    locationLine = contextLine(),
+    detailText = descriptionLine(),
+    attributionText = formatReportAttribution(reportedAtMillis, reporter, nowMillis),
+    thumbsUpCount = thumbsUpCount,
+    thumbsUpActive = thumbsUpActive,
+    showNotThere = showsNotThereButton(),
 )
 
 /**
@@ -73,14 +128,18 @@ fun AlertDetails.distanceMilesFrom(from: GeoPoint): Double =
 
 /**
  * Formats how long ago a report was made relative to [nowMillis], for example `Just now`,
- * `10 min ago`, or `2 h ago`. Times in the future show as `Just now`.
+ * `10 min ago`, `2 h ago`, or `18 days ago`. Times in the future show as `Just now`.
  */
 fun formatReportAge(reportedAtMillis: Long, nowMillis: Long): String {
     val minutes = (nowMillis - reportedAtMillis).coerceAtLeast(0L) / MILLIS_PER_MINUTE
     return when {
         minutes < 1L -> "Just now"
         minutes < MINUTES_PER_HOUR -> "$minutes min ago"
-        else -> "${minutes / MINUTES_PER_HOUR} h ago"
+        minutes < MINUTES_PER_DAY -> "${minutes / MINUTES_PER_HOUR} h ago"
+        else -> {
+            val days = minutes / MINUTES_PER_DAY
+            if (days == 1L) "1 day ago" else "$days days ago"
+        }
     }
 }
 
@@ -114,9 +173,19 @@ fun AlertDetails.contextLine(): String? {
         .takeIf { it.isNotEmpty() }
 }
 
+/**
+ * Report description for its own line on the full card, or null when there is none or when
+ * [contextLine] already shows it.
+ */
+fun AlertDetails.descriptionLine(): String? {
+    val text = description?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return text.takeUnless { contextLine()?.contains(text) == true }
+}
+
 private fun RoadAlert.toDetails(): AlertDetails = AlertDetails(
     id = id,
     category = category,
+    subtype = subtype,
     location = location,
     roadName = roadName,
     context = context,
@@ -124,6 +193,7 @@ private fun RoadAlert.toDetails(): AlertDetails = AlertDetails(
     reporter = reporter,
     reportedAtMillis = reportedAtMillis,
     thumbsUpCount = thumbsUpCount,
+    jamPoints = points,
 )
 
 private fun TrafficJam.toDetails(): AlertDetails? {
@@ -139,5 +209,15 @@ private fun TrafficJam.toDetails(): AlertDetails? {
     )
 }
 
+/** Badge color for [details], using the jam scale for traffic jams and the pin color otherwise. */
+fun alertBadgeColor(details: AlertDetails): Int =
+    if (details.category == RoadAlertCategory.TRAFFIC_JAM) {
+        jamColorArgb(details.jamLevel ?: DEFAULT_JAM_LEVEL)
+    } else {
+        alertPinColor(details.category)
+    }
+
 private const val MILLIS_PER_MINUTE = 60_000L
 private const val MINUTES_PER_HOUR = 60L
+private const val MINUTES_PER_DAY = 24L * MINUTES_PER_HOUR
+private const val DEFAULT_JAM_LEVEL = 3

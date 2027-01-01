@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.razor.drive.model.AppSettings
 import com.razor.drive.model.AlertDistance
@@ -21,6 +22,9 @@ import kotlinx.coroutines.flow.map
 /** Persistent app settings. */
 interface SettingsRepository {
     val settings: Flow<AppSettings>
+
+    /** Ids of alerts the driver marked "Not there" on this device. */
+    val dismissedAlertIds: Flow<Set<String>>
 
     suspend fun setMapStyle(style: MapStyle)
 
@@ -48,6 +52,8 @@ interface SettingsRepository {
 
     suspend fun setAlertHazards(enabled: Boolean)
 
+    suspend fun setAlertStoppedCars(enabled: Boolean)
+
     suspend fun setAlertRoadworks(enabled: Boolean)
 
     suspend fun setAlertClosures(enabled: Boolean)
@@ -61,6 +67,9 @@ interface SettingsRepository {
     suspend fun setAlertDistance(distance: AlertDistance)
 
     suspend fun setSpeedLimitWarning(enabled: Boolean)
+
+    /** Saves one alert id as locally dismissed, so its card and map mark stay hidden. */
+    suspend fun dismissAlert(alertId: String)
 }
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "razor_settings")
@@ -96,6 +105,7 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
                 alertPolice = preferences[Keys.ALERT_POLICE] ?: defaults.alertPolice,
                 alertCrashes = preferences[Keys.ALERT_CRASHES] ?: defaults.alertCrashes,
                 alertHazards = preferences[Keys.ALERT_HAZARDS] ?: defaults.alertHazards,
+                alertStoppedCars = preferences[Keys.ALERT_STOPPED_CARS] ?: defaults.alertStoppedCars,
                 alertRoadworks = preferences[Keys.ALERT_ROADWORKS] ?: defaults.alertRoadworks,
                 alertClosures = preferences[Keys.ALERT_CLOSURES] ?: defaults.alertClosures,
                 alertTrafficJams = preferences[Keys.ALERT_TRAFFIC_JAMS] ?: defaults.alertTrafficJams,
@@ -107,6 +117,12 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
                 speedLimitWarning = preferences[Keys.SPEED_LIMIT_WARNING] ?: defaults.speedLimitWarning,
             )
         }
+
+    override val dismissedAlertIds: Flow<Set<String>> = dataStore.data
+        .catch { error ->
+            if (error is IOException) emit(emptyPreferences()) else throw error
+        }
+        .map { preferences -> preferences[Keys.DISMISSED_ALERT_IDS] ?: emptySet() }
 
     override suspend fun setMapStyle(style: MapStyle) {
         dataStore.edit { it[Keys.MAP_STYLE] = style.name }
@@ -160,6 +176,10 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
         dataStore.edit { it[Keys.ALERT_HAZARDS] = enabled }
     }
 
+    override suspend fun setAlertStoppedCars(enabled: Boolean) {
+        dataStore.edit { it[Keys.ALERT_STOPPED_CARS] = enabled }
+    }
+
     override suspend fun setAlertRoadworks(enabled: Boolean) {
         dataStore.edit { it[Keys.ALERT_ROADWORKS] = enabled }
     }
@@ -188,6 +208,15 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
         dataStore.edit { it[Keys.SPEED_LIMIT_WARNING] = enabled }
     }
 
+    override suspend fun dismissAlert(alertId: String) {
+        val id = alertId.trim()
+        if (id.isEmpty()) return
+        dataStore.edit { preferences ->
+            val current = preferences[Keys.DISMISSED_ALERT_IDS] ?: emptySet()
+            preferences[Keys.DISMISSED_ALERT_IDS] = current + id
+        }
+    }
+
     private object Keys {
         val MAP_STYLE = stringPreferencesKey("map_style")
         val MAP_VIEW_MODE = stringPreferencesKey("map_view_mode")
@@ -202,6 +231,7 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
         val ALERT_POLICE = booleanPreferencesKey("alert_police")
         val ALERT_CRASHES = booleanPreferencesKey("alert_crashes")
         val ALERT_HAZARDS = booleanPreferencesKey("alert_hazards")
+        val ALERT_STOPPED_CARS = booleanPreferencesKey("alert_stopped_cars")
         val ALERT_ROADWORKS = booleanPreferencesKey("alert_roadworks")
         val ALERT_CLOSURES = booleanPreferencesKey("alert_closures")
         val ALERT_TRAFFIC_JAMS = booleanPreferencesKey("alert_traffic_jams")
@@ -211,5 +241,6 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
         val ALERT_VOICE_ENABLED = booleanPreferencesKey("camera_voice_enabled")
         val ALERT_DISTANCE = stringPreferencesKey("camera_alert_distance")
         val SPEED_LIMIT_WARNING = booleanPreferencesKey("speed_limit_warning")
+        val DISMISSED_ALERT_IDS = stringSetPreferencesKey("dismissed_alert_ids")
     }
 }

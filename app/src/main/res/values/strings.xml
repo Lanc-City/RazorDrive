@@ -41,6 +41,15 @@
     <string name="where_to_no_recents">No recent destinations yet. Search for a place to get started.</string>
     <string name="where_to_choose_shortcut">Choose a place for %1$s</string>
     <string name="where_to_cancel">Cancel</string>
+    <string name="shortcut_set_title">Set %1$s</string>
+    <string name="shortcut_use_current_location">Use where I am now</string>
+    <string name="shortcut_current_location_name">Current location</string>
+    <string name="shortcut_current_location_unavailable">Current location unavailable</string>
+    <string name="shortcut_accuracy">Accuracy ±%1$d m</string>
+    <string name="shortcut_search_address">Search for the address or ZIP code</string>
+    <string name="shortcut_selected_location">Selected location</string>
+    <string name="shortcut_save">Save</string>
+    <string name="shortcut_remove">Remove</string>
 
     <!-- Place details -->
     <string name="place_open_now">Open now</string>
@@ -110,6 +119,7 @@
     <string name="navigation_follow_route">Follow the route</string>
     <string name="navigation_rerouting">Off route · Rerouting…</string>
     <string name="navigation_rerouting_detail">Finding a new route</string>
+    <string name="navigation_then">Then</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -154,10 +164,10 @@
     <string name="deflock_cameras_summary">Show DeFlock license plate readers from OpenStreetMap on the map</string>
     <string name="alert_voice_alerts">Voice and chime alerts</string>
     <string name="alert_voice_alerts_summary">Say short warnings like \"Police ahead\" or \"Camera ahead\" when you approach a Waze alert or DeFlock camera. Plays a chime when voice is not ready.</string>
-    <string name="alert_distance">Alert distance</string>
-    <string name="camera_distance_near">0.25 mi</string>
-    <string name="camera_distance_normal">0.4 mi</string>
-    <string name="camera_distance_early">0.5 mi</string>
+    <string name="alert_distance">Alert timing</string>
+    <string name="camera_distance_near">Near</string>
+    <string name="camera_distance_normal">Normal</string>
+    <string name="camera_distance_early">Early</string>
     <string name="section_search">Search &amp; Privacy</string>
     <string name="use_without_google">Use without Google</string>
     <string name="use_without_google_summary">Skip Google search and the live Google traffic corridor. Use Photon, Nominatim, OSRM, and Valhalla only. Live Waze reports turn off.</string>
@@ -177,6 +187,8 @@
     <string name="alert_crashes_summary">Crashes and accidents</string>
     <string name="alert_hazards">Hazards</string>
     <string name="alert_hazards_summary">Pot holes, bad weather, and objects on the road</string>
+    <string name="alert_stopped_cars">Stopped cars</string>
+    <string name="alert_stopped_cars_summary">Cars stopped on the road or on the shoulder</string>
     <string name="alert_roadworks">Roadworks</string>
     <string name="alert_roadworks_summary">Construction and road work</string>
     <string name="alert_closures">Road closures</string>
@@ -187,20 +199,19 @@
     <!-- Live report details -->
     <string name="alert_title_police">Police</string>
     <string name="alert_title_speed_camera">Speed camera</string>
+    <string name="alert_title_mobile_police_camera">Mobile police camera</string>
     <string name="alert_title_crash">Crash</string>
     <string name="alert_title_hazard">Hazard</string>
+    <string name="alert_title_car_stopped">Stopped car</string>
     <string name="alert_title_roadworks">Roadworks</string>
     <string name="alert_title_closure">Road closure</string>
     <string name="alert_title_traffic_jam">Traffic jam</string>
     <string name="alert_distance_away">%1$s away</string>
-    <string name="alert_details_dismiss">Close alert</string>
-    <string name="alert_details_confirm">Got it</string>
+    <string name="alert_details_not_there">Not there</string>
     <string name="alert_details_thumbs_up">Thumbs up: %1$d</string>
     <string name="alert_details_thumbs_up_active">Thumbs up selected: %1$d</string>
     <string name="camera_deflock_title">License plate reader</string>
     <string name="camera_deflock_subtitle">DeFlock camera</string>
-    <string name="camera_deflock_note">DeFlock license plate reader from OpenStreetMap</string>
-    <string name="camera_details_dismiss">Close camera</string>
     <string name="camera_ahead_speech">Camera ahead</string>
     <string name="alert_speech_police">Police ahead</string>
     <string name="alert_speech_speed_camera">Speed camera ahead</string>

@@ -144,6 +144,17 @@ class WazeRoadAlertRepositoryTest {
     }
 
     @Test
+    fun notThere_delegatesToDriverReportsAndReportsAcceptance() = runTest {
+        driverReports.notThereAccepted = true
+        assertTrue(repository.notThere("driver-1"))
+        assertEquals(listOf("driver-1"), driverReports.notThereIds)
+
+        driverReports.notThereAccepted = false
+        assertFalse(repository.notThere("feed-only"))
+        assertEquals(listOf("driver-1", "feed-only"), driverReports.notThereIds)
+    }
+
+    @Test
     fun clear_dropsRetainedReportsAndDriverSession() = runTest {
         driverReports.reports = listOf(alert("driver-1", RoadAlertCategory.POLICE))
         repository.refresh(center, includeAlerts = true, includeTraffic = false)
@@ -177,6 +188,8 @@ class WazeRoadAlertRepositoryTest {
         var error: Exception? = null
         var thumbsUpAccepted: Boolean = false
         val thumbsUpIds = mutableListOf<String>()
+        var notThereAccepted: Boolean = false
+        val notThereIds = mutableListOf<String>()
         val requestedBounds = mutableListOf<AlertBounds>()
         val centers = mutableListOf<GeoPoint>()
         var clearCount: Int = 0
@@ -198,6 +211,11 @@ class WazeRoadAlertRepositoryTest {
         override suspend fun thumbsUp(alertId: String): Boolean {
             thumbsUpIds += alertId
             return thumbsUpAccepted
+        }
+
+        override suspend fun notThere(alertId: String): Boolean {
+            notThereIds += alertId
+            return notThereAccepted
         }
 
         override fun clear() {
